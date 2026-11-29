@@ -1,0 +1,56 @@
+CAD-PART V0.7.12 | 2026-11-30
+안정 기준: V0.7.7 (V0.7.8~V0.7.11에서 개발한 품번 좌표 변경 코드는 사용하지 않음)
+
+[이번 수정]
+1. 기존 '부품목록' 앵커, 5개 헤더, 부품 추출, 좌측 연속표, 병합 셀, 관계 매칭 등은 V0.7.7 유지.
+2. 도면 자체 품명은 기존 V0.7.7과 같은 위치 및 알고리즘으로 추출.
+3. 도면 자체의 품번은:
+   A. 실제 도면 자체 품명이 검출된 위치 근방에서 '도번' 텍스트 객체를 탐지.
+   B. '도번'의 실제 삽입점 좌표 (x,y)를 확인.
+   C. 탐색 목표 좌표는 (x+40, y) (즉 X만 +40).
+   D. 동일 MODEL/LAYOUT, 대상 좌표 X±12, Y±7 내 다른 텍스트 객체 검사.
+   E. '도번', '도면크기', '도면번호' 표제어는 절대로 품번으로 선택하지 않음.
+   F. 숫자 8자리 우선; 6~12자리 숫자 또는 숫자가 들어간 품번형 문자열도 후보로 인정.
+   G. 적절한 후보가 없는 경우 공란/NOT_FOUND 계열 상태; 후보 충돌은 REVIEW_AMBIGUOUS.
+4. 원본 DWG 파일명만으로 임의 품번을 생성하지 않음.
+5. V0.7.7의 계층 구조, Level별 색상, [도면 후보] 행 제거, 실제 품명 표기는 그대로 유지.
+
+[배포 파일]
+01_cadpart_v03_전체소스.txt → 사내 승인절차 후 cadpart_v03.py
+02_cadpart_hierarchy_v01_전체소스.txt → 사내 승인절차 후 cadpart_hierarchy_v01.py
+03_사용안내.txt → 이 안내서
+
+[실행]
+1. 기존 작동 중인 V0.7.7 Python 소스와 CAD_RESULT/RUNS 결과를 백업하세요.
+2. 승인된 방식으로 TXT 전체 코드를 준비해 같은 파일명(.py)으로 교체하세요.
+3. DWG 파일을 CAD_INPUT에 두고 AutoCAD 2019 실행 상태에서:
+   python cadpart_v03.py
+4. 최신 RUNS 폴더의 DRAWING_TITLE_RESULTS.csv를 먼저 확인하세요.
+   - drawing_part_name
+   - dobun_label_x, dobun_label_y (실제 '도번' 글자의 삽입점)
+   - part_target_x (dobun_label_x + 40)
+   - part_target_y (dobun_label_y와 동일)
+   - drawing_part_number
+   - number_status / number_candidate_count
+5. 계층형 엑셀은 다음으로 만듭니다:
+   python cadpart_hierarchy_v01.py
+
+[산출물]
+CAD_RESULT/RUNS/최신실행번호/
+- DRAWING_TITLE_RESULTS.csv : 도번 레이블 및 실제 번호 탐색 증거
+- BOM_ROWS_CANDIDATES.csv : V0.7.7 기준 부품목록
+- DIRECT_LINK_CANDIDATES_V072.csv : V0.7.7 기준 도면 관계
+- BOM_HIERARCHY_V0712.xlsx : 도면 시작 파란 행에 도면 품명/품번 출력
+- BOM_HIERARCHY_V0712.csv
+- HIERARCHY_SUMMARY_V0712.json
+
+[실제 도면 시험 시 확인]
+- DWG 읽기 성공 수, 기존 부품 행 수 및 관계 후보 수가 V0.7.7과 같은지
+- 도면 자체 품명 추출 정확도가 유지되는지
+- 도번 레이블 탐지 건수 및 품번 정확 추출 건수
+- 기존의 연한 파란색 도면 행과 Level별 음영색 유지 여부
+- 부품번호가 '도번'이라는 문자열로 저장되는 사례가 없어야 함
+
+[안전]
+사내 보안 도면, 품번, 사업 관련 CSV/XLSX, 실경로는 공개 GitHub에 올리지 마세요.
+새 탐색 기능은 현장 DWG 74개 데이터로 아직 검증되지 않았습니다.
