@@ -1391,7 +1391,9 @@ DO_BUN_LABEL_SEARCH_X=100.0
 DO_BUN_LABEL_SEARCH_Y=45.0
 
 def _drawing_title_text(texts,space,target_x,target_y):
-    """Unmodified V0.7.7 OWN drawing name detection."""
+    """Find a text whose insertion point is near the user's indicated point.
+    Do not guess a filename-derived part name/ID if no evidence found.
+    """
     ranked=[]
     for t in texts:
         if t["space"]!=space:
@@ -1407,6 +1409,7 @@ def _drawing_title_text(texts,space,target_x,target_y):
         return "","NOT_FOUND","",""
     ranked.sort(key=lambda z:z[0])
     score,nearest=ranked[0]
+    # Distinct texts very close to target are ambiguous; preserve evidence.
     ambiguous=(len(ranked)>1 and
                abs(ranked[1][0]-score)<.15 and
                ranked[1][1]["v"].strip()!=nearest["v"].strip())
