@@ -1,0 +1,58 @@
+CAD-PART V0.7.13 | 2026-11-30
+기준: 정상 작동했던 V0.7.7 → 품번 탐색 추가 V0.7.12 → 목표좌표 우선 V0.7.13
+
+[핵심 수정]
+도면 자체 품명은 V0.7.7 원본과 동일하게 추출.
+도면 자체 품번은 현재 V0.7.12처럼 해당 도면 품명 근방의 실제 '도번'
+문자 좌표를 찾아 (도번_x + 40, 도번_y)를
+part_target_x, part_target_y로 설정함.
+
+V0.7.12는 여러 '도번' 표제란의 주변 후보 중 8자리 숫자 여부를
+먼저 검사하므로, 실제 part_target_x/y에서 더 먼 8자리 번호가
+선택될 수 있었음.
+
+V0.7.13은 가장 연관성 높은 '도번' 텍스트 한 개를 기준으로 고정하고,
+해당 part_target_x/y 반경 X±12 Y±7 내에서 거리가 가장 가까운
+유효 텍스트를 우선 선택. 같은 거리인 경우 8자리 숫자를 우선.
+'도번', '도면크기', '도면번호' 등 텍스트는 제외.
+후보가 없거나 경쟁 후보가 비슷하면 NOT_FOUND/REVIEW_AMBIGUOUS 처리.
+유효 번호를 파일명으로 임의 생성하지 않음.
+
+[변경하지 않은 핵심]
+V0.7.7 부품목록 및 품명 추출 로직, 5개 헤더 인식,
+병합행/좌측 추가표, 직속 관계 매칭, AutoCAD COM 안정화,
+V0.7.7의 계층 구조 및 Level별 음영색.
+
+[파일]
+01_cadpart_v03_전체소스.txt -> cadpart_v03.py
+02_cadpart_hierarchy_v01_전체소스.txt -> cadpart_hierarchy_v01.py
+03_사용안내.txt -> 본 파일
+
+[실행]
+현재 정상 작동 중인 파이썬 파일과 CAD_RESULT/RUNS 결과는 백업.
+코드는 회사의 승인된 방식으로 준비.
+AutoCAD 2019 실행 후:
+python cadpart_v03.py
+python cadpart_hierarchy_v01.py
+
+[검증]
+최신 CAD_RESULT/RUNS 폴더의 DRAWING_TITLE_RESULTS.csv에서 확인:
+- dobun_label_x / dobun_label_y : 실제 도번 글자 좌표
+- part_target_x = dobun_label_x +40
+- part_target_y = dobun_label_y
+- number_x / number_y : 실제 선택된 값의 좌표
+- drawing_part_number : 선택된 품번
+- number_status : FOUND / NOT_FOUND 계열 / REVIEW_AMBIGUOUS
+
+산출물:
+- DRAWING_TITLE_RESULTS.csv
+- BOM_ROWS_CANDIDATES.csv
+- DIRECT_LINK_CANDIDATES_V072.csv
+- BOM_HIERARCHY_V0713.xlsx
+- BOM_HIERARCHY_V0713.csv
+- HIERARCHY_SUMMARY_V0713.json
+
+DWG 개수, 기존 부품 행 수 및 직접 관계 후보 수가 안정적인
+이전 실행 결과에서 변하지 않았는지 우선 비교.
+실제 74개 도면에서의 새 좌표 선택 정확도는 아직 검증되지 않음.
+실제 DWG/품번/사내 CSV·엑셀은 공개 GitHub에 업로드 금지.
