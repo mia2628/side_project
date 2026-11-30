@@ -1,0 +1,88 @@
+CAD-PART V0.7.16 | 2026-11-30 | 기준 소스 V0.7.7
+목적: 품번 추출을 part_target_x/y 그대로 수행하고 실패원인을 CSV에 노출.
+
+[중요: 기존 정상 기능 보존]
+- V0.7.7의 부품목록 탐지, 5개 헤더, 병합 셀 및 좌측표 추출,
+  직속 상하위 관계 후보, COM 열기·닫기, Level별 음영색 그대로
+- 도면 자체 품명 탐색 함수 _drawing_title_text 그대로
+- 도면 자체 품번 목표좌표도 V0.7.7 그대로:
+  part_target_x = anchor_x + 30
+  part_target_y = anchor_y - 45
+  (주의: 이 값은 V0.7.7 기준이며, 후속 버전의 '도번 X+40' 규칙과 다름)
+- 목표좌표는 이번 시험에서 임의로 보정하지 않음.
+
+[새 번호 추출]
+- part_target_x/y 근처의 수집된 모든 텍스트 후보를 진단 기록
+- X±12, Y±7 이내에서 제일 가까운 텍스트를 우선 선택
+- '도번', '도면크기', '도면번호' 등 표제어는 제외
+- 특정 8자리 형식을 선행 조건으로 사용하지 않음
+- 유효 후보가 충돌하면 REVIEW_AMBIGUOUS 및 번호 공란
+- 가장 가까운 문자가 숫자를 전혀 포함하지 않으면 REVIEW_NON_NUMERIC 및 번호 공란
+- 발견되지 않으면 NOT_FOUND 및 번호 공란
+- DWG 파일명에서 임의 번호를 생성하지 않음.
+
+[신규 파일]
+CAD_RESULT/RUNS/최신실행폴더/DRAWING_NUMBER_NEARBY_TEXT.csv
+열:
+ drawing,target_x,target_y,candidate_text,text_x,text_y,dx,dy,distance,
+ entity_type,space,selection_status,exclusion_reason
+
+진단 반경 X±40, Y±28 내에서 필터링 전 문자 후보를 기록.
+실제 선택 반경 X±12, Y±7 밖의 문자는 OUTSIDE_MATCH_WINDOW.
+별도 레코드가 NO_SCANNED_TEXT_IN_AUDIT_WINDOW이면
+해당 공간/좌표에 스캔된 텍스트가 없다는 뜻이며, 실제 DWG에 텍스트가
+없다고 단정할 수 없음. TEXT/MTEXT/ATTRIB 수집, 블록 참조,
+좌표 변환, 문자 정렬점 및 외부참조를 추가 확인해야 함.
+
+[객체 종류 정보]
+기존 AutoCAD scan 결과에 entity_type 메타데이터만 추가 기록.
+AcDbText / AcDbMText / AcDbAttribute 등의 원시 ObjectName.
+기존 'tag'와 텍스트 내용, XY 계산, 추출 결과는 변경하지 않음.
+기존 스캐너는 TEXT, MTEXT, ATTRIB, AttributeDefinition 및 블록을
+순회하지만, XREF는 순회하지 않고, 일부 객체의 정렬점은 삽입점과
+다를 수 있으므로 실패 사례를 해당 CSV를 통해 분석해야 함.
+
+[배포 파일]
+01_cadpart_v03_전체소스.txt -> cadpart_v03.py
+02_cadpart_hierarchy_v01_전체소스.txt -> cadpart_hierarchy_v01.py
+03_사용안내.txt -> 이 안내문
+
+[실행]
+1. 기존 정상 V0.7.7 파일과 CAD_RESULT/RUNS 결과를 백업
+2. 두 전체 TXT를 사내 규정에 맞게 준비해 .py 전체 파일을 교체
+   (코드 뒤에 덧붙이지 말 것)
+3. AutoCAD 실행 전에 문법 검사:
+   python -m py_compile cadpart_v03.py
+   python -m py_compile cadpart_hierarchy_v01.py
+4. 오프라인 자체 검사:
+   python cadpart_v03.py --selftest
+   예상: V0.7.16|NUMBER_XY_TESTS|5/5|PASS
+   기존 계층/연결 자체 검사도 실행됨.
+5. AutoCAD 2019에서:
+   python cadpart_v03.py
+   python cadpart_hierarchy_v01.py
+
+[생성 결과]
+CAD_RESULT/RUNS/최신실행폴더/
+- DRAWING_NUMBER_NEARBY_TEXT.csv (신규 진단)
+- DRAWING_TITLE_RESULTS.csv
+- BOM_ROWS_CANDIDATES.csv
+- DIRECT_LINK_CANDIDATES_V072.csv
+- BOM_HIERARCHY_V0716.xlsx
+- BOM_HIERARCHY_V0716.csv
+- HIERARCHY_SUMMARY_V0716.json
+
+[최종 검증]
+- 74개 DWG 읽기 수, 부품목록 행 수, 직속 연결 후보 수가
+  V0.7.7 결과와 같은지 확인.
+- DRAWING_NUMBER_NEARBY_TEXT.csv에서 실제 품번이 있는지 확인.
+- 숫자가 있는데 기록은 되었지만 EXCLUDED라면 선택 정책 문제.
+- 숫자가 기록되지 않으면 원본 CAD 텍스트 스캔 또는 좌표계 문제.
+- 실제 도면에서 일부 품번이 도번 레이블의 오른쪽에 존재하더라도
+  V0.7.7 part_target_xy와 일치하지 않으면 이 버전에서 자동 이동시키지 않음.
+  해당 사례는 목표좌표와 실제 문자의 차이(dx,dy)를 보고 후속 판단.
+- 실제 사내 74개 DWG 검증 전에는 품번 추출 정확도를 확정할 수 없음.
+
+[보안]
+회사 도면, 품번, 추출 CSV/XLSX, 사내 실경로는 PUBLIC GitHub 업로드 금지.
+공개 GitHub에는 일반화한 소스와 가상 테스트만 등록.
