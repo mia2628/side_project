@@ -1,0 +1,87 @@
+CAD-PART V0.7.17 | 2026-11-30 | PART_TARGET XY 정확 위치 우선
+
+[기준 및 범위]
+정상 작동했던 V0.7.7 부품목록 추출, 좌측 추가표, 병합행 복원,
+상하위 후보 연결, 계층 구조 및 Level별 음영색 유지.
+기존 품명 추출 _drawing_title_text()도 유지.
+이번 변경은 V0.7.16의 품번 후보 선택 및 좌표 표시 방식만 대상으로 함.
+
+[중요: 2종류의 좌표를 구분]
+part_target_x/y = 추출을 요청한 목표 좌표
+number_x/y = 번호 추출에 성공했을 때 사용한 조회 기준 좌표
+source_text_x/y = 선택된 AutoCAD 문자 객체의 실제 삽입점 좌표
+
+따라서 번호가 선택되면 number_x == part_target_x,
+number_y == part_target_y가 되도록 함.
+반면 source_text_x/y는 실제 삽입점이어서 part_target과 다를 수 있음.
+이것은 텍스트 좌표 자체를 실제로 옮기는 코드가 아님.
+값을 읽지 못하면 number_x/y 및 source_text_x/y를 공란으로 둠.
+
+[탐색 기준]
+- 목표좌표는 V0.7.7과 동일: part_target_x=anchor_x+30,
+  part_target_y=anchor_y-45 (임의 이동 없음)
+- 먼저 X/Y 각각 ±0.75 좌표 단위 안의 문자 중 가장 가까운 대상 탐색
+- 정확 범위에 없을 때 X±12/Y±7 내 문자 후보를 검토 대상으로 조회
+- '도번','도면크기','도면번호' 등 표제란 문구 제외
+- 숫자 8자리 강제하지 않음. 다만 숫자가 없는 텍스트는 검토만.
+- 동거리의 서로 다른 번호는 REVIEW_AMBIGUOUS로 처리, 임의 확정 금지.
+- 정확좌표 성공 상태: FOUND_EXACT_TARGET
+- 가까운 좌표만 성공 상태: REVIEW_NEARBY_TARGET
+- 후보 없음: NOT_FOUND
+- 더 넓은 진단 반경 X±40/Y±28의 다른 텍스트는
+  DRAWING_NUMBER_NEARBY_TEXT.csv에 별도 저장됨.
+
+[배포 3개 파일]
+01_cadpart_v03_전체소스.txt -> 기존 cadpart_v03.py 파일명
+02_cadpart_hierarchy_v01_전체소스.txt -> 기존 cadpart_hierarchy_v01.py 파일명
+03_사용안내.txt -> 본 안내
+
+[반드시 전체 교체]
+현재 사용하는 .py 파일 및 CAD_RESULT/RUNS/ 결과 백업.
+다운로드한 TXT 전체 코드를 승인된 절차로 반입, 기존 코드를 덧붙이지
+말고 같은 파일명의 .py 전체 내용으로 교체.
+
+[사전 문법 검사]
+python -m py_compile cadpart_v03.py
+python -m py_compile cadpart_hierarchy_v01.py
+
+[가상 데이터 테스트]
+python cadpart_v03.py --selftest
+정상 실행이면:
+V0.7.17|NUMBER_XY_TESTS|7/7|PASS
+기존 계층/연결 자체 검사도 이어짐.
+
+[실제 실행]
+python cadpart_v03.py
+python cadpart_hierarchy_v01.py
+
+[결과]
+CAD_RESULT/RUNS/최신실행번호/
+- DRAWING_TITLE_RESULTS.csv:
+    drawing_part_name
+    drawing_part_number
+    part_target_x,part_target_y
+    number_x,number_y (조회 기준 좌표)
+    source_text_x,source_text_y (실제 CAD 텍스트 삽입점)
+    number_status
+- DRAWING_NUMBER_NEARBY_TEXT.csv:
+    candidate_text / text_x / text_y / dx / dy /
+    selection_status / exclusion_reason
+- BOM_ROWS_CANDIDATES.csv (기존)
+- DIRECT_LINK_CANDIDATES_V072.csv (기존)
+- BOM_HIERARCHY_V0717.xlsx
+- BOM_HIERARCHY_V0717.csv
+- HIERARCHY_SUMMARY_V0717.json
+
+[현장 성공 판정]
+1. 품명이 V0.7.7과 동일하게 추출되는지.
+2. 기존 부품 행 수와 연결 후보 수 감소가 없는지.
+3. drawing_part_number가 실제 도면 자체 품번과 일치하는지.
+4. 번호가 기록된 행의 number_x/y가 part_target_x/y와 같은지.
+5. source_text_x/y가 실제 객체 위치를 정확히 기록하는지.
+6. NUMBER_XY_TESTS 자체 검사 결과 및 진단 후보 기록 확인.
+
+주의: 숫자가 같다는 사실만으로 문자 추출 성공으로 판단하면 안 됨.
+실제 번호 값, source_text 좌표 및 NUMBER_NEARBY 진단을 함께 검증해야 함.
+실제 74개 사내 DWG 실행 결과는 아직 미검증.
+실제 도면·품번·사업 데이터는 공개 GitHub에 게시 금지.
