@@ -1,0 +1,73 @@
+CAD-PART V0.7.18 / 2026-11-30
+기준: V0.7.7의 부품목록·상하위 관계 정상 로직 보존
+수정: V0.7.17의 번호 좌표/번호값 불일치 문제
+
+[핵심 원칙]
+number_x, number_y는 실제 선택된 AutoCAD 문자 객체의 삽입점 좌표.
+drawing_part_number는 바로 그 같은 문자 객체의 TextString.
+part_target_x/y는 검색 대상의 예상 좌표로만 사용.
+탐색 성공 시 number_x/y를 part_target_x/y로 강제로 덮어쓰지 않음.
+source_text_x/y는 선택 문자 객체의 실제 좌표와 같게 기록(호환 열).
+찾지 못하면 번호, number_x/y 모두 공란. 허위 FOUND 금지.
+
+[추출 동작]
+1. V0.7.7 품명 추출과 기존 부품목록/관계 연결 유지.
+2. V0.7.7 part_target_x=anchor_x+30, part_target_y=anchor_y-45 사용.
+3. 동일 MODEL/LAYOUT의 실제 스캔 문자 객체를 목표좌표 근처에서 탐색.
+4. 가장 먼저 X±0.75/Y±0.75 이내 유효 문자 검색.
+5. 없으면 X±12/Y±7 근접 후보를 REVIEW_NEARBY_TARGET 상태로 기록.
+6. '도번','도면크기','도면번호' 등 표제어는 제외.
+7. 같은 수준의 다른 품번 후보는 REVIEW_AMBIGUOUS로 기록하고
+   임의의 한 값을 확정하지 않음.
+8. 선택된 문자 객체의 좌표와 값이 진단 데이터에 일치하는지 검사.
+9. 숫자값 포맷 필터로 8자리만 강제하지 않음.
+
+[추가 진단]
+DRAWING_NUMBER_NEARBY_TEXT.csv에 텍스트, 실 좌표,
+선택/제외 이유를 저장함. 문자 자체가 검색에 나타나지 않으면
+객체 수집, 삽입점/정렬점, 블록 변환, MTEXT/ATTRIB 등을 확인 필요.
+
+[다운로드 후 파일명]
+01_cadpart_v03_전체소스.txt -> cadpart_v03.py
+02_cadpart_hierarchy_v01_전체소스.txt -> cadpart_hierarchy_v01.py
+03_사용안내.txt -> 본 안내
+
+[안전한 실행 순서]
+기존 두 .py 및 CAD_RESULT/RUNS 결과 백업.
+사내 승인 방식으로 TXT 전체 소스를 받아 파일 전체 교체.
+(이전 소스 끝에 덧붙이지 말 것.)
+
+문법 검사:
+python -m py_compile cadpart_v03.py
+python -m py_compile cadpart_hierarchy_v01.py
+
+가상 데이터 검사:
+python cadpart_v03.py --selftest
+예상 문구: V0.7.18|NUMBER_XY_TESTS|7/7|PASS
+
+실제 도면 검사:
+python cadpart_v03.py
+python cadpart_hierarchy_v01.py
+
+[출력]
+CAD_RESULT/RUNS/최신실행폴더/
+DRAWING_TITLE_RESULTS.csv
+  drawing_part_number : 실제 선택한 문자 객체의 값
+  number_x/number_y : 실제 해당 문자 객체의 삽입점
+  source_text_x/y : number_x/y와 동일한 값
+  part_target_x/y : 예상 조회 중심(일치하지 않을 수 있음)
+  number_status : FOUND_EXACT_TARGET, REVIEW_NEARBY_TARGET,
+                  REVIEW_AMBIGUOUS, NOT_FOUND 등
+DRAWING_NUMBER_NEARBY_TEXT.csv : 실제 인접 객체와 선택/제외 원인
+BOM_HIERARCHY_V0718.xlsx : 계층형 엑셀
+BOM_HIERARCHY_V0718.csv
+HIERARCHY_SUMMARY_V0718.json
+
+[중요]
+이 수정은 '실제 품번 텍스트 객체를 찾은 경우' 좌표와 값을 일치시킵니다.
+실제 DWG에서 해당 텍스트 객체가 스캔되지 않았다면 번호 추출은 실패하며
+좌표를 맞춰 적는 것만으로는 해결되지 않습니다.
+사내 74개 도면 실측 검증은 아직 수행되지 않았습니다.
+
+[보안]
+실제 DWG 및 사내 품번·사업 결과를 공개 GitHub에 업로드 금지.
