@@ -1,0 +1,73 @@
+CAD-PART V0.7.15 | 2026-11-30 | part_target_XY 직접 텍스트 검색
+
+[정확히 고친 문제]
+사용자는 DRAWING_TITLE_RESULTS.csv에서 name_target_x/y에 가까운 실제
+drawing_part_name은 잘 추출되지만, part_target_x/y가 올바르게 기록되어도
+drawing_part_number가 제대로 추출되지 않는다고 확인했습니다.
+
+이전 V0.7.14.1에는 품번 전용으로 임의의 후보 점수/문자 형식 검증이
+들어가 있었는데, 이번에는 그 과정을 제거했습니다.
+이미 추출 성공한 품명과 똑같은 _drawing_title_text() 함수를 재사용합니다.
+
+[실제 적용 순서]
+1. 품명은 기존 V0.7.7의 검증된 좌표/텍스트 추출 방식 유지.
+2. 품명 주변에서 '도번' 레이블 한 개를 찾고 그 좌표 +40 X,
+   Y 동일값을 part_target_x/y로 정의. 기존 값 산출 규칙과 동일.
+3. 이 part_target_x/y를 _drawing_title_text()의 입력으로 넘겨
+   가장 가까운 도면 문자 객체를 찾음.
+4. 도번/도면크기/도면번호/품번/품명 등 표제어만 추출 후보에서 제외.
+5. 번호 형식(8자리, 혼합형, 4자리 미만)에 따른 추가 제한 없음.
+6. 동일 MODEL/LAYOUT 내 X±12, Y±7 범위. 품명과 정확히 동일한
+   상대 좌표 탐색 방식.
+7. 숫자가 전혀 없는 문자를 택한 경우 REVIEW_NON_NUMERIC 경고.
+8. 실제 문자 객체가 없으면 NUMBER_NOT_FOUND. 파일명으로 값 생성 금지.
+
+[기존 유지]
+부품목록 및 5개 헤더, 추출 행/병합/연속표, 관계 연결,
+Level별 음영색과 도면 시작 행의 품명/품번 표시 로직은 그대로 둠.
+from __future__ import annotations 구문은 없음 (V0.7.14.1 유지).
+
+[배포 3개 파일]
+01_cadpart_v03_전체소스.txt  → cadpart_v03.py
+02_cadpart_hierarchy_v01_전체소스.txt → cadpart_hierarchy_v01.py
+03_사용안내.txt → 본 문서
+
+[중요: 소스 교체]
+기존 두 .py 파일 및 CAD_RESULT/RUNS 폴더 백업.
+새 코드를 파일 아래에 붙이지 말고 승인된 방식으로 전체 교체.
+DWG가 CAD_INPUT 폴더에 있어야 함.
+
+[실행 전 확인]
+python -m py_compile cadpart_v03.py
+python -m py_compile cadpart_hierarchy_v01.py
+
+[가상 좌표 자체 테스트 (AutoCAD 없이)]
+python cadpart_v03.py --selftest
+예상 신규 문구:
+V0.7.15|DIRECT_TARGET_SELFTEST|PASS
+(기존 V0.7.7 계층/관계 자체 테스트도 이어서 수행됨.)
+
+[실제 실행]
+python cadpart_v03.py
+python cadpart_hierarchy_v01.py
+
+[결과 확인]
+CAD_RESULT/RUNS/최신실행폴더/DRAWING_TITLE_RESULTS.csv:
+part_target_x / part_target_y : 품번 목표 좌표
+number_x / number_y           : 선택된 텍스트 좌표
+drawing_part_number            : 선택된 값
+number_status                  : FOUND / REVIEW_NON_NUMERIC / NUMBER_NOT_FOUND 등
+
+계층형 엑셀:
+BOM_HIERARCHY_V0715.xlsx
+BOM_HIERARCHY_V0715.csv
+HIERARCHY_SUMMARY_V0715.json
+
+[검증 요청]
+- 74개 DWG의 부품 추출 건수, 관계 후보 수가 안정 V0.7.7과 같은지
+- '도번' 글자가 품번으로 들어가는 사례가 없는지
+- part_target_x/y와 number_x/y가 같거나 가까운지
+- 품번 정확 추출 건수 / NOT_FOUND / REVIEW_NON_NUMERIC
+
+참고: 실제 사내 DWG/CSV를 공개 GitHub에 업로드하지 마세요.
+GitHub 등록은 확인했지만 해당 CAD 환경에서 74개 DWG 실행은 아직 미검증입니다.
