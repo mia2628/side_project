@@ -1441,7 +1441,9 @@ def _drawing_number_from_dobun(texts,space,name_x,name_y):
         return "","LABEL_NOT_FOUND","","","","",0
     labels.sort()
     results=[]
-    for _,lx,ly in labels:
+    # Commit to the closest actual '도번' label; do not mix target
+    # coordinates from other title blocks on the same DWG.
+    for _,lx,ly in labels[:1]:
         tx,ty=lx+DO_BUN_DX,ly
         for obj in texts:
             if obj.get("space")!=space:
