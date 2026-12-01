@@ -1,0 +1,2 @@
+V0.7.43 BLOCK REFERENCE CACHE
+V0.7.41 기반. 기존 cadpart_parallel.py 백업 후 01 TXT를 동일 파일명으로 교체. 기존 MASTER 및 profiler 유지. 22개 동일 DWG, 모든 CAD 작업 저장 후 종료, python cadpart_parallel.py. 기존 도면 내 블록 정의 멤버 캐시 대상에 중첩 BlockReference/MInsertBlock 추가, Name/HasAttributes/InsertionPoint/XScaleFactor/YScaleFactor/Rotation 성공값만 재사용. GetAttributes, 좌표 변환, 탐색 순서, 실패 처리 유지. 원본 파일 수정 없음; worker collect 메모리 패치. 캐시 영구 저장 없음. PARALLEL_TIMING.csv scan_seconds 평균 및 마지막 줄 전달. 7 CSV PASS 필수. 반복 중첩 블록이 적으면 효과 제한적. 실제 Python/AutoCAD 실행 미검증. 실패 시 V0.7.41 복귀.
