@@ -1,0 +1,2 @@
+CAD-PART V0.7.30 / 2026-12-01
+V0.7.29 기준. Count 및 Item(i) 순서, 객체 종류, 속성, 좌표, 블록 재귀, 추출 조건 및 결과 형식 유지. COM Item 메서드 바인딩을 컬렉션당 한 번 수행하고 실패 시 기존 방식 사용. 실제 COM 속도 향상은 래퍼에 따라 달라짐. PowerShell 한 줄에 단계명, 단계 경과시간 STAGE, 전체 ELAPSED 표시. Windows에서는 isatty가 false여도 진행 표시 시도(리다이렉션 시 CR 기록 가능). 기존 TRANSITION_TIMING.csv 유지. 계층 엔진 원본 그대로. 01 TXT를 cadpart_v03.py로 교체하고 python cadpart_v03.py 실행. 실도면 및 Python 실행 검증 미실시. 기존 결과와 행별 비교 후 사용. V0.7.29 창 숨김 및 복원 동작 유지. 공개 저장소에 사내 자료 업로드 금지.
