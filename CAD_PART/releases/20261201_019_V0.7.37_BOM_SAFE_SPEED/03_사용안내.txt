@@ -1,0 +1,4 @@
+CAD-PART V0.7.37 / 2026-12-01
+01: V0.7.36 기반. 캐시 파일이 없을 때 중복 COM 열린 문서 검사 생략, PRE_SCAN 분석 캐시를 영구 캐시 저장 검증에 재사용. 수집/추출 함수 불변. 신규 도면 SCAN 자체의 큰 개선은 기대하기 어려움. ObjectDBX 및 다중 AutoCAD 병렬 미적용. 기존 파일 해시 병렬 유지. 코드 해시 변경으로 기존 캐시 재생성 필요.
+02: 동일한 FOUND 품번/품명 및 part_key_candidate, HEADER_COMPLETE 상태이고 실제 부품행 있는 형제 도면이 있을 때만 빈 도면의 독립 루트 표시 제거. 실제 PART 행 및 연결, 원본 CSV 유지. 부품 있는 추가 도면은 유지. 미확정/다른 품목 유지. 추가 도면에 부품행 있는 경우의 통합은 기존 관계 방식 유지. 파일명 규칙이 다르면 제외되지 않을 수 있음. 기존 결과로 02만 실행 가능. 출력 BOM_HIERARCHY_V0737.xlsx.
+01 TXT -> cadpart_v03.py, 02 TXT -> cadpart_hierarchy_v01.py. python cadpart_v03.py / python cadpart_hierarchy_v01.py. 계층 selftest 추가했으나 Python 및 AutoCAD 실행 검증 미실시. 동일 도면 비교 필요. 공개 저장소에 사내 데이터 금지.
