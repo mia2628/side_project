@@ -1,0 +1,74 @@
+CAD-PART V0.7.28 | 2026-12-01 | FAST SCAN STATUS
+기준: V0.7.27 / 사용자 요청: 정확도 및 추출 방법 불변, 속도 개선, PowerShell에 한 줄만 진행 출력
+
+[이번 변경 1 - 불필요한 Python 전체 문자 재검색 제거]
+V0.7.27이 이미 AutoCAD COM으로 완전히 수집한 TEXT 목록만 사용.
+새로운 COM API, 필터, 문자 수집 제한, 도면번호 식별 규칙 없음.
+- _text_in_y_band(): 원본 리스트의 Y좌표를 한 번 정렬해 인덱스 작성.
+- 동일한 Y범위 조회는 이진 검색으로 후보 인덱스만 획득.
+- 결과는 반드시 원래 TEXT 리스트의 인덱스 순으로 다시 정렬.
+- 원래 포함 조건 lower <= y < upper 를 그대로 보존.
+- _row_line_groups, _cell_tokens_in_band, geometry_owner_rows에서
+  기존 리스트 전체 검색을 같은 결과의 Y범위 인덱스 검색으로 대체.
+- X열 경계, space 판정, 품번·품명·수량, 셀 병합, 가로선 소유와
+  중복 판정, 기존 row 순서/정렬 방식은 모두 그대로.
+- 인덱스는 texts 리스트 객체가 바뀌면 자동으로 새로 생성.
+- 인덱스는 AutoCAD에 전혀 접근하지 않음.
+- 블록 정의 COM 재사용 최적화(V0.7.27) 역시 보존.
+
+[이번 변경 2 - PowerShell 한 줄 진행 상태]
+JARVIS / J.A.R.V.I.S 문구, 시작 배너, 매 도면마다 출력되던
+진행률 여러 줄을 모두 제거.
+현재 활성 한 줄을 약 0.45초마다 새로 씀(같은 줄 덮어쓰기):
+DWG 12/74 | SCAN | ELAPSED 02:40 | PROCESSING /
+DWG 12/74 | SCAN | ELAPSED 02:41 | PROCESSING -
+현재 단계는 OPEN_METHOD, OPEN_CALL, SCAN, ROWS, CLOSE 등으로
+변할 수 있으며 작업 자체와는 무관한 콘솔 표시입니다.
+도면 스캔 완료 후 결과 저장 및 중복 정리 시 새 로그를 계속
+쌓지 않고 한 줄 최종 결과를 출력.
+PowerShell 터미널이 아닌 출력 리다이렉션 환경에서는
+회전 상태 출력을 생략함.
+실패(E01,E02,E35 등)의 오류 메시지는 안전상 유지.
+--selftest의 테스트 결과 메시지도 유지.
+
+[절대 변경하지 않은 것]
+- AutoCAD 2019 COM 연결, OPEN_METHOD/E33, E31/지연·복구
+- DWG 읽기·닫기, 0.40초/0.30초 고정 대기
+- TEXT/MTEXT/ATTRIB, GetBoundingBox, 블록 재귀 추출,
+  Line/Polyline 가로선, 그 외 개별 객체 스캔
+- '부품목록' / 헤더 5종 / 도면 자체 품명·품번
+- 저항기 여러 품번(rc2012/rc2013/rc2014) 및 코팅액 rok 중복 제거
+- 좌측 추가 표 / 부품별 QPA / 상위·하위 관계
+- 결과 CSV 필드 및 엑셀 Level별 10색 음영
+
+[배포 파일]
+01_cadpart_v03_전체소스.txt -> cadpart_v03.py
+02_cadpart_hierarchy_v01_전체소스.txt -> cadpart_hierarchy_v01.py
+03_사용안내.txt -> 본 안내
+
+[기존 파일명 그대로 실행]
+python -m py_compile cadpart_v03.py
+python -m py_compile cadpart_hierarchy_v01.py
+python cadpart_v03.py --selftest
+python cadpart_v03.py
+python cadpart_hierarchy_v01.py
+
+[검증]
+- 기존 V0.7.27 파일 두 개와 CAD_RESULT/RUNS 이전 결과 백업.
+- 정상 동작하던 같은 CAD_INPUT 도면으로 비교.
+- SUMMARY.json의 elapsed_seconds, dwg_files, scan_success_drawings,
+  part_row_candidates, scan_busy_drawings 등 비교.
+- BOM_ROWS_CANDIDATES.csv, DRAWING_TITLE_RESULTS.csv,
+  DIRECT_LINK_CANDIDATES_V072.csv, GEOMETRY_ROW_OWNERSHIP.csv의
+  행별 값과 정렬 순서를 비교.
+- V0.7.28 출력 계층형 엑셀은 BOM_HIERARCHY_V0728.xlsx.
+- 실제 사용자 데이터 일치가 확인되어야만 안정 버전으로 승격.
+- COM/DWG Open이 병목이라면 Python 좌표 검색 개선 효과는 작을 수 있음.
+- 기존 E33/OPEN_METHOD 문제가 지속되면 이 속도 개선은
+  COM 접속 오류를 해결하지 않음.
+
+[실험 상태]
+GitHub 코드 작성 및 원본 순서 유지하는 Y범위 선택 알고리즘
+합성 사례 35건 비교 완료; 모두 일치.
+AutoCAD 2019 실도면 실행 및 실행시간 측정은 이 환경에서 미실시.
+공개 GitHub에 사내 DWG·품번·결과 파일·회사 경로 올리지 말 것.
