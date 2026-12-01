@@ -904,23 +904,36 @@ GEOMETRY_FIELDS=["drawing","table_id","item_no","lower_y","upper_y",
                  "part_number","part_y","decision","reason"]
 
 def _geometry_sep_lines(horizontal_segments, header):
-    """Full-width boundaries only. Short dividers within the part ID column
-    MUST NOT be mistaken for a boundary between BOM item numbers."""
+    """Merge connected collinear CAD line pieces before using row borders.
+
+    A row boundary may be 5 independent horizontal lines, one per column.
+    Short lines within only the part-number column never cover the first
+    ordinal column, even after merging, so cannot split a BOM item.
+    """
     x0=float(header["품번_x"])
     x3=float(header["부품번호_x"])
-    valid=[]
-    for seg in horizontal_segments:
-        if seg["space"]!=header["space"]:
-            continue
-        if seg["x0"]>x0+1.5 or seg["x1"]<x3+1.5:
-            continue
-        valid.append(float(seg["y"]))
-    valid.sort()
-    deduped=[]
-    for y in valid:
-        if not deduped or abs(y-deduped[-1])>.40:
-            deduped.append(y)
-    return deduped
+    segments=sorted((float(a["y"]),float(a["x0"]),float(a["x1"]))
+                    for a in horizontal_segments
+                    if a["space"]==header["space"])
+    groups=[]
+    for y,left,right in segments:
+        if not groups or abs(y-groups[-1][0])>.4:
+            groups.append([y,[(left,right)]])
+        else:
+            groups[-1][1].append((left,right))
+    full=[]
+    for y,intervals in groups:
+        intervals.sort()
+        merged=[]
+        for left,right in intervals:
+            if merged and left<=merged[-1][1]+1.2:
+                merged[-1]=(merged[-1][0],max(right,merged[-1][1]))
+            else:
+                merged.append((left,right))
+        if any(left<=x0+1.5 and right>=x3+1.5
+               for left,right in merged):
+            full.append(y)
+    return full
 
 def _geometry_bom_rows(texts,horizontal_segments,header,source_rows,table_id):
     """Substitute only when complete FULL-WIDTH row separators are validated.
@@ -1077,6 +1090,17 @@ def geometry_bom_selftest():
         return {"x0":x0,"x1":x1,"y":y,"space":"MODEL"}
     lines=[line(y) for y in (4,25,60,110)]
     lines.extend([line(75,60,105),line(90,60,105)]) # internal SHORT rules
+    # Real CAD tables often draw each full-row boundary as five line pieces.
+    pieces=[]
+    for y in (4,25,60,110):
+        for left,right in ((5,22),(22,42),(42,62),(62,82),(82,105)):
+            pieces.append(line(y,left,right))
+    pieces.append(line(75,60,105))
+    assert len(_geometry_sep_lines(pieces,header))==4
+    split_rows,split_audit=_geometry_bom_rows(texts,pieces,header,rows,"T1")
+    assert split_rows is not None
+    assert [(z["item_no"],z["part_number"]) for z in split_rows if z["part_number"]]==[
+        (2,"rok"),(3,"rc2012"),(3,"rc2013"),(3,"rc2014")]
     new,audit=_geometry_bom_rows(texts,lines,header,rows,"T1")
     assert new is not None
     ids=[(r["item_no"],r["part_number"]) for r in new if r["part_number"]]
