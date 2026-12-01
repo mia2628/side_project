@@ -1,0 +1,74 @@
+CAD-PART V0.7.19 | 2026-12-01 | 도면번호 헤더 기준 Y−50
+기준 소스: 안정 검증된 V0.7.7 전체 코드
+
+[이번에 변경한 좌표 - 매우 중요]
+'부품목록' 기준 앵커가 아니라, 해당 부품목록에서 검증된
+'도면번호' 표제어(5번째 헤더)의 실제 좌표를 사용함.
+
+DRAWING_TITLE_RESULTS.csv에는
+  drawing_number_header_x = HEADER_RESULTS.csv 의 '도면번호_x'
+  drawing_number_header_y = HEADER_RESULTS.csv 의 '도면번호_y'
+  part_target_x = drawing_number_header_x
+  part_target_y = drawing_number_header_y - 50
+가 기록됨.
+
+drawing_part_number는 해당 목표 좌표 주변에 실제 존재하는 TEXT에서 읽음.
+번호가 확인되면 number_x/y에 실제 문자 삽입점 좌표를 기록함.
+'도번','도면크기','도면번호' 등 제목 글자는 번호로 저장하지 않음.
+보통 8자리지만 혼합형 번호도 허용; 거리가 거의 같은 다른 번호가
+복수 존재하면 REVIEW_AMBIGUOUS로 처리하여 임의 확정하지 않음.
+X±12, Y±7 탐색 반경은 V0.7.7 기준 그대로 유지.
+
+[변경하지 않은 기능]
+- '부품목록' 앵커 탐지
+- 품번/품명/수량/부품번호/도면번호 5개 헤더 인식
+- 실제 부품목록 행, 왼쪽 연속표, 병합행 복원
+- 부품 자체 품명 인식: 기존 V0.7.7 name_target_x/y 유지
+- 직속 부모·자식 관계 후보와 계층 Level별 음영색
+- CAD 열기/닫기 및 재시도 안정화
+
+[배포된 파일]
+01_cadpart_v03_전체소스.txt -> cadpart_v03.py
+02_cadpart_hierarchy_v01_전체소스.txt -> cadpart_hierarchy_v01.py
+03_사용안내.txt -> 이 안내
+
+[실행]
+1. 사내 기존 V0.7.7 소스 및 CAD_RESULT/RUNS 결과 백업.
+2. 회사 승인된 절차로 새 TXT 전체코드를 반입.
+3. 기존 .py 뒤에 붙여넣지 말고 소스 전체를 새 .py로 교체.
+4. 사전 문법 검사:
+    python -m py_compile cadpart_v03.py
+    python -m py_compile cadpart_hierarchy_v01.py
+5. 가상 좌표 자체 검사:
+    python cadpart_v03.py --selftest
+   기대 문구: V0.7.19|HEADER_Y_MINUS_50_TESTS|PASS
+6. AutoCAD 2019 실행 후:
+    python cadpart_v03.py
+    python cadpart_hierarchy_v01.py
+
+[검증 파일]
+CAD_RESULT/RUNS/최신실행폴더/
+- HEADER_RESULTS.csv : 실제 도면번호_x, 도면번호_y
+- DRAWING_TITLE_RESULTS.csv : header_x/y, part_target_x/y, number_x/y,
+  drawing_part_number, number_status
+- BOM_ROWS_CANDIDATES.csv : 기존 부품목록 추출
+- DIRECT_LINK_CANDIDATES_V072.csv : 기존 직접 연결 후보
+- BOM_HIERARCHY_V0719.xlsx : 품명/품번 및 Level별 음영색
+- BOM_HIERARCHY_V0719.csv
+- HIERARCHY_SUMMARY_V0719.json
+
+[검증할 사항]
+1. part_target_x = '도면번호_x', part_target_y = '도면번호_y' - 50
+2. drawing_part_number가 실제 DWG 대표 품번과 일치하는지
+3. 기존 도면 대표 품명/부품목록 행수/직접 관계 후보 수 유지 여부
+4. number_status FOUND / NOT_FOUND / REVIEW_AMBIGUOUS 건수
+
+[정확도 한계]
+도면번호 헤더 좌표는 헤더 후보들의 기하학적 대표 좌표임.
+실제 표제란 품번 TEXT 삽입점/정렬점이 목표에서 멀거나
+블록·속성·외부참조 속에 있으면 검색에 실패할 수 있음.
+이 경우 추측해서 다른 번호를 입력하지 않음.
+AutoCAD 2019 사내 74개 도면 실측 테스트는 아직 수행되지 않음.
+
+[보안]
+실제 군 관련 DWG, 사내 품번, 결과 CSV/XLSX는 PUBLIC GitHub 업로드 금지.
