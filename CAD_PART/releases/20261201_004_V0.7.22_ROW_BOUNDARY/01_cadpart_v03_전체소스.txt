@@ -1019,10 +1019,13 @@ def geometry_owner_rows(texts,segments,header,source_rows,table_id):
                     continue
                 seen.add(normalized)
                 found.append((part,float(obj["y"])))
-        if not found:
-            # Do not delete any previously extracted baseline candidate.
+        if len(found)<2:
+            # A normal single-number row is NOT in this change's scope.
+            # Preserve V0.7.21 output byte-for-byte for these ordinals.
             output.extend(existing)
-            audit.append((table_id,number,"GEOM_EMPTY_KEEP_BASELINE",low,high,0))
+            audit.append((table_id,number,
+                          "GEOM_SINGLE_KEEP_BASELINE" if found else
+                          "GEOM_EMPTY_KEEP_BASELINE",low,high,len(found)))
             continue
         for sub,(part,py) in enumerate(found,1):
             # Use same stable group name/quantity and its original row order.
