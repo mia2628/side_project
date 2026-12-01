@@ -1,0 +1,196 @@
+# -*- coding: utf-8 -*-
+"""V0.7.40.1 isolated AutoCAD connection and read-only OPEN/CLOSE probe."""
+import csv
+import ctypes
+import multiprocessing as mp
+import os
+import time
+import traceback
+from pathlib import Path
+from datetime import datetime
+from queue import Empty
+
+ROOT=Path(__file__).resolve().parent
+INPUT=ROOT/"CAD_INPUT"
+OUTPUT=ROOT/"CAD_RESULT"
+def pid_for(app):
+    pid=ctypes.c_ulong()
+    hwnd=int(app.HWND)
+    ctypes.windll.user32.GetWindowThreadProcessId(hwnd,ctypes.byref(pid))
+    if not pid.value: raise RuntimeError("Cannot identify AutoCAD PID")
+    return pid.value
+
+def call(fn):
+    import pythoncom
+    deadline=time.monotonic()+20
+    while True:
+        try: return fn()
+        except Exception as exc:
+            hr=getattr(exc,"hresult",None)
+            if hr not in (-2147418111,-2147417846) or time.monotonic()>=deadline: raise
+            pythoncom.PumpWaitingMessages()
+            time.sleep(.3)
+
+def dynamic(obj):
+    import win32com.client.dynamic
+    return win32com.client.dynamic.Dispatch(obj._oleobj_)
+
+def same_path(a,b):
+    return os.path.normcase(os.path.normpath(str(a)))==os.path.normcase(os.path.normpath(str(b)))
+
+def find_doc(app,target,pid):
+    if pid_for(app)!=pid: raise RuntimeError("PID_CHANGED")
+    docs=dynamic(call(lambda:app.Documents))
+    found=[]
+    for j in range(int(call(lambda:docs.Count))):
+        d=dynamic(call(lambda:docs.Item(j)))
+        if same_path(call(lambda:d.FullName),target): found.append(d)
+    if len(found)>1: raise RuntimeError("DUPLICATE_DOCUMENT")
+    return found[0] if found else None
+
+def await_doc(app,target,pid):
+    deadline=time.monotonic()+25
+    last=None
+    while time.monotonic()<deadline:
+        try:
+            d=find_doc(app,target,pid)
+            if d is not None: return d
+        except Exception as exc:
+            last=exc
+        time.sleep(.3)
+    raise RuntimeError("DOCUMENT_LOOKUP_FAILED:"+str(last))
+
+def worker(index,paths,ready,commands,results):
+    import pythoncom
+    import win32com.client
+    pythoncom.CoInitialize()
+    app=None
+    try:
+        app=win32com.client.DispatchEx("AutoCAD.Application")
+        pid=pid_for(app)
+        ready.put((index,pid,"OK"))
+        # No document access until controller verifies distinct new processes.
+        while True:
+            cmd=commands.get()
+            if cmd=="STOP": break
+            if cmd not in ("SERIAL","PARALLEL"): raise RuntimeError("Invalid command")
+            for path in paths:
+                doc=None
+                row=dict(mode=cmd,worker=index,pid=pid,open_seconds=0,close_seconds=0,status="FAIL")
+                stage="PRECHECK"
+                submitted=False
+                try:
+                    target=str(Path(path).resolve())
+                    if find_doc(app,target,pid) is not None:
+                        raise RuntimeError("Drawing already open")
+                    stage="OPEN_METHOD"
+                    docs=dynamic(call(lambda:app.Documents))
+                    method=call(lambda:docs.Open)
+                    stage="OPEN_CALL"
+                    t=time.perf_counter()
+                    submitted=True
+                    # Submit once; an ambiguous failure may still have opened the file.
+                    open_error=None
+                    try:
+                        returned=method(target,True)
+                    except Exception as exc:
+                        open_error=exc
+                    stage="DOCUMENT_LOOKUP"
+                    try:
+                        doc=await_doc(app,target,pid)
+                    except Exception as exc:
+                        raise RuntimeError(str(exc)+"; OPEN="+str(open_error)) from exc
+                    row["open_seconds"]=time.perf_counter()-t
+                    stage="READONLY"
+                    if not bool(call(lambda:doc.ReadOnly)): raise RuntimeError("Not read-only")
+                    stage="CLOSE"
+                    t=time.perf_counter()
+                    call(lambda:doc.Close(False))
+                    row["close_seconds"]=time.perf_counter()-t
+                    doc=None
+                    stage="CLOSE_VERIFY"
+                    if find_doc(app,target,pid) is not None: raise RuntimeError("Document still open")
+                    row["status"]="PASS"
+                except Exception as exc:
+                    row["error"]=stage+":"+type(exc).__name__+":"+str(exc)[:220]
+                    # Do not close an unverified document or resubmit an ambiguous open.
+                    if doc is not None and stage=="READONLY":
+                        try:
+                            if pid_for(app)==pid and same_path(call(lambda:doc.FullName),target):
+                                call(lambda:doc.Close(False))
+                        except Exception: pass
+                results.put(row)
+            results.put(dict(mode=cmd,worker=index,done=True))
+    except Exception as exc:
+        ready.put((index,0,type(exc).__name__+":"+str(exc)[:120]))
+    finally:
+        # Never Quit: DispatchEx may attach to an existing server.
+        app=None
+        pythoncom.CoUninitialize()
+def existing_pids():
+    import subprocess
+    out=subprocess.check_output(["tasklist","/FI","IMAGENAME eq acad.exe","/FO","CSV","/NH"],text=True,errors="replace")
+    return {int(r[1]) for r in csv.reader(out.splitlines()) if len(r)>1 and r[0].lower()=="acad.exe" and r[1].isdigit()}
+def main():
+    paths=sorted(INPUT.rglob("*.dwg"),key=lambda p:str(p).casefold())
+    if len(paths)<2: raise RuntimeError("Need at least two DWG files")
+    paths=paths[:min(6,len(paths))]
+    OUTPUT.mkdir(exist_ok=True)
+    out=OUTPUT/("DUAL_PROBE_"+datetime.now().strftime("%Y%m%d_%H%M%S"))
+    out.mkdir()
+    old=existing_pids()
+    ctx=mp.get_context("spawn")
+    ready=ctx.Queue(); results=ctx.Queue()
+    queues=[ctx.Queue(),ctx.Queue()]
+    jobs=[paths[::2],paths[1::2]]
+    procs=[]; rows=[]; times={}; pids=[]; status="FAIL"; error=""
+    try:
+        for i in range(2):
+            p=ctx.Process(target=worker,args=(i+1,[str(x) for x in jobs[i]],ready,queues[i],results))
+            p.start();procs.append(p)
+            # Start one server at a time to reduce startup races.
+            idx,pid,msg=ready.get(timeout=180)
+            if idx!=i+1 or msg!="OK" or pid in old or pid in pids:
+                raise RuntimeError("Independent new CAD instance not verified: "+str((idx,pid,msg)))
+            pids.append(pid)
+            print("WORKER %d | PID %d | CONNECTED"%(idx,pid),flush=True)
+        def receive(mode,expected):
+            done=set()
+            while len(done)<expected:
+                row=results.get(timeout=180)
+                if row.get("mode")!=mode: raise RuntimeError("Unexpected result")
+                if row.get("done"): done.add(row["worker"])
+                else:
+                    rows.append(row)
+                    print("%s | W%d | OPEN %.2fs | CLOSE %.2fs | %s"%(mode,row["worker"],row["open_seconds"],row["close_seconds"],row["status"]),flush=True)
+                    if row["status"]!="PASS": raise RuntimeError("Read-only probe failed")
+        t=time.perf_counter()
+        for q in queues:
+            q.put("SERIAL");receive("SERIAL",1)
+        times["SERIAL"]=time.perf_counter()-t
+        t=time.perf_counter()
+        for q in queues:q.put("PARALLEL")
+        receive("PARALLEL",2)
+        times["PARALLEL"]=time.perf_counter()-t
+        if len(rows)!=2*len(paths): raise RuntimeError("Missing probe results")
+        status="PASS"
+    except Exception as exc:
+        error=type(exc).__name__+":"+str(exc)
+        print(error,flush=True)
+        if rows and rows[-1].get("error"): print(rows[-1]["error"],flush=True)
+    finally:
+        for q in queues:q.put("STOP")
+        for p in procs:
+            p.join(10)
+            if p.is_alive():
+                print("Worker still busy; inspect AutoCAD. No forced termination.",flush=True)
+        with (out/"DUAL_PROBE.csv").open("w",encoding="utf-8-sig",newline="") as f:
+            w=csv.DictWriter(f,fieldnames=["mode","worker","pid","open_seconds","close_seconds","status","error"])
+            w.writeheader();w.writerows(rows)
+        import json
+        (out/"DUAL_SUMMARY.json").write_text(json.dumps(dict(status=status,pids=pids,drawings=len(paths),times=times,error=error),indent=2),encoding="utf-8")
+        print("V0.7.40.1|DWG%d|%s|SERIAL %.2fs|PARALLEL %.2fs"%(len(paths),status,times.get("SERIAL",0),times.get("PARALLEL",0)),flush=True)
+    return 0 if status=="PASS" else 1
+if __name__=="__main__":
+    mp.freeze_support()
+    raise SystemExit(main())
