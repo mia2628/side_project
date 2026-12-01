@@ -1,0 +1,2 @@
+V0.7.40.1 DUAL OPEN RECOVERY
+01 TXT -> cadpart_dual_probe.py 기존 테스트 파일만 교체. cadpart.py, cadpart_hierarchy.py, cadpart_profiler.py 변경 금지. 이전 테스트가 완전히 종료되었는지 확인하고 작업 저장 후 AutoCAD 창 모두 종료. python cadpart_dual_probe.py 실행. 기존과 동일 최대 6개 순차/병렬 읽기 전용 OPEN/CLOSE. 반환 객체 FullName 미사용, 동일 PID의 late-bound Documents 컬렉션에서 경로 확인. OPEN 중복 호출 방지, COM busy 재시도(속성/close), 오류 단계 출력. 실제 라이선스 문제 여부 미확정. 자동 강제 종료 없음. Python/AutoCAD 실환경 검증 미실시. 원본 추출/계층 코드 변경 없음. 실패 시 마지막 오류와 PID 전달. 사내 자료 업로드 금지.
