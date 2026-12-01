@@ -1,0 +1,88 @@
+CAD-PART V0.7.22 — BOM FULL-ROW GEOMETRY | 2026-12-01
+MID-FIX 원본: CAD_PART/checkpoints/20261201_V0.7.21_MID_FIX
+이 버전은 원본 V0.7.21 코드를 복사해 새 폴더에서만 수정함.
+
+[변경 목표]
+한 품목(예: 품번 3 저항기)의 병합된 품명/수량 셀과 부품번호 3행:
+rc2012, rc2013, rc2014 를 모두 누락 없이 추출하고,
+다음 품목(예: 품번 2 코팅액)의 rok가 앞 행으로 섞여 중복되지 않게 함.
+
+[핵심 구현]
+- 기존 '부품목록' 앵커/5개 헤더 탐색/부품목록/상하위 관계/
+  도면 자신의 품명·품번(TEXT GetBoundingBox) / Level별 색상 유지.
+- 기존 텍스트 스캔은 바꾸지 않고 DWG 스캔과 동시에 LINE/Polyline
+  수평 선분만 별도 horizontal_segments 배열에 저장. 기존 texts에는
+  선 도형을 넣지 않음.
+- CAD 표 경계가 여러 LINE 조각으로 되어 있으면 같은 Y축에
+  이어진 선분을 병합해 전체 가로선으로 판단함.
+- '품번' 첫 열부터 '부품번호' 열까지 걸쳐 있는 전체 가로선만
+  다른 품목을 나누는 경계로 사용.
+- 부품번호 열 내부의 짧은 가로선은 저항기 같은 한 품목 안의
+  하위번호 행 구분으로 보고 품목 자체를 나누지 않음.
+- 전체 가로선들로 품목 번호 1/2/3의 상하 영역을 검증한 뒤,
+  각 영역의 부품번호(TEXT, MTEXT)를 모두 읽음.
+- 영역 안의 부품번호는 해당 품목에만 귀속됨.
+- 각 객체는 같은 소유 품목 안에서 중복 수집되지 않도록 처리.
+- 소유권이 다른 다음 품목의 rok는 앞 품목 저항기에서 제외.
+- 기존 기본 추출+하단 복구 결과를 실제 가로선 경계가 확실한
+  테이블 그룹에서만 새 영역 추출로 대체함. 확실하지 않으면
+  V0.7.21의 기존 결과를 그대로 사용함.
+- 정상 병합 셀의 '수량 7'은 그룹 정보로만 보존. 생성한 세
+  하위품번에 7개씩 임의 복사하지 않음. 첫 추출 레코드에만
+  원본 그룹 수량을 남기고 나머지 수량은 공란/REVIEW_REQUIRED.
+- 부품번호가 실제 존재하지 않는 품목 행은 임의 생성하지 않음.
+
+[새 진단]
+BOM_GEOMETRY_ROW_AUDIT.csv
+  drawing,table_id,item_no,lower_y,upper_y,part_number,part_y,
+  decision,reason
+ASSIGN_GEOMETRY: 가로선 경계로 품목을 배정한 경우
+PRESERVE_EMPTY: 부품번호가 없는 행을 보존한 경우
+진단 CSV에 나타나지 않는 행은 경계 확인 불충분으로 기존 방식 적용.
+검증 조건은 모든 인접 품목 사이의 전체 가로선 및 상하 경계선.
+이 조건을 충족하지 못하는 도면은 조용히 기존 기능으로 복귀.
+
+[파일]
+01_cadpart_v03_전체소스.txt -> cadpart_v03.py
+02_cadpart_hierarchy_v01_전체소스.txt -> cadpart_hierarchy_v01.py
+03_사용안내.txt -> 본 안내
+사용자는 기존 .py 이름과 단일 실행 명령을 유지.
+MID-FIX와 이전 릴리스 소스는 GitHub에서 덮어쓰지 않음.
+
+[안전한 검증 순서]
+1) MID-FIX V0.7.21 .py 2개 및 CAD_RESULT/RUNS 기존 결과를 백업.
+2) 사내 승인된 절차로 전체 TXT 소스를 .py 파일로 준비.
+   기존 .py 끝에 붙여넣지 말고 통째로 교체.
+3) 문법/자체 테스트 (DWG 실행 불필요):
+   python -m py_compile cadpart_v03.py
+   python -m py_compile cadpart_hierarchy_v01.py
+   python cadpart_v03.py --selftest
+   기대: V0.7.22|GEOMETRY_BOM_TESTS|PASS
+4) 먼저 문제를 확인한 DWG 복사본 1개만 CAD_INPUT에서 테스트:
+   python cadpart_v03.py
+   python cadpart_hierarchy_v01.py
+5) 결과를 확인한 후 나머지 도면으로 확대.
+
+[결과]
+CAD_RESULT/RUNS/최신 실행폴더/
+  BOM_ROWS_CANDIDATES.csv
+  BOM_GEOMETRY_ROW_AUDIT.csv [NEW]
+  DRAWING_TITLE_RESULTS.csv
+  DIRECT_LINK_CANDIDATES_V072.csv
+  BOM_HIERARCHY_V0722.xlsx
+  BOM_HIERARCHY_V0722.csv
+  HIERARCHY_SUMMARY_V0722.json
+
+[이번 예시 검증 기대]
+(품목 3, 저항기): rc2012, rc2013, rc2014 각 1회
+(품목 2, 코팅액): rok 1회
+(품목 3, 저항기): rok 0회
+
+[실도면 검증 전 한계]
+- 가로선이 CAD에서 독립 LINE/Polyline이 아니거나 좌표/길이가
+  끊긴 경우, 안전을 위해 기존 추출값을 유지할 수 있음.
+- 실제 DWG의 부품목록 수량과 하위별 수량 관계는 이미지 하나만으로
+  확정하지 않으므로 원본 수량을 임의 배분하지 않음.
+- 사내 DWG에서의 정확도와 AutoCAD 2019 COM 실행은 아직 검증 전.
+- 원본 DWG, 품번, 사내 경로, 결과 CSV/XLSX를 PUBLIC GitHub에
+  업로드하지 말 것.
