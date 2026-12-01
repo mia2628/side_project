@@ -1,0 +1,2 @@
+V0.7.40 DUAL CAD PROBE
+기존 cadpart.py / cadpart_hierarchy.py / cadpart_profiler.py 수정 금지. 01 TXT -> cadpart_dual_probe.py. 기존 작업 저장 후 AutoCAD 모두 종료 권장. python cadpart_dual_probe.py 실행. CAD_INPUT 처음 최대 6개 도면을 읽기 전용으로 순차/병렬 OPEN CLOSE. 신규 독립 PID 2개 확인 전 도면 접근 금지. DispatchEx가 기존 인스턴스 반환 시 FAIL. 원본 저장 금지. 자동 Quit/강제 종료 없음, 종료 후 새 AutoCAD 창은 직접 확인하고 닫기. 순차 후 병렬 실행이므로 OS 캐시 효과가 섞인 탐색적 측정, 확정 속도 비교 아님. 결과 CAD_RESULT/DUAL_PROBE_*/DUAL_PROBE.csv 및 DUAL_SUMMARY.json. 실제 추출 미수행, MASTER 결과 변경 없음. Python/AutoCAD 실행 검증 미실시. 라이선스 및 사내 정책 준수. 오류 시 기존 작업 유지.
