@@ -1,0 +1,86 @@
+CAD-PART V0.7.20 | 2026-12-01 | 도면번호 헤더 Y−50 좌표 검증 + TEXT 정렬점 진단
+안정 기준: V0.7.7 / 입력: AutoCAD 2019 DWG
+
+[핵심 확인]
+V0.7.19 코드의 좌표는 사용자 규칙을 정확히 구현했음:
+part_target_x = HEADER_RESULTS.csv의 도면번호_x
+part_target_y = HEADER_RESULTS.csv의 도면번호_y - 50
+품명 name_target은 기존 V0.7.7 그대로.
+N01은 파일을 읽고 일부 부품목록을 얻었다는 메시지로 볼 수 있으며,
+도면 자체 품번 검출 성공을 보장하지 않음.
+
+[이번 V0.7.20 개선]
+- 품번 목표는 반드시 검증된 '도면번호' 헤더 (X, Y−50). 임의 좌표 변경 금지
+- 실제 TEXT 글자는 정렬방식에 따라 InsertionPoint가 화면의 표시 위치와
+  달라질 수 있어, 기존 수집 x/y는 보존하면서 TextAlignmentPoint를
+  추가로 수집 가능한 경우 메타데이터로 저장.
+- 품번에 한해 삽입점/정렬점 중 목표에 가까운 점을 기준으로 후보 탐색.
+- 번호 아닌 '도번', '도면크기', '도면번호' 등 표제 문구 제외.
+- 번호가 8자리면 거리 동률에서 우선하되 다른 숫자/혼합 품번도 인정.
+- 후보 거리가 비슷한 서로 다른 번호가 있으면 REVIEW_AMBIGUOUS.
+- 기존 BOM/헤더 인식, 직속 관계, AutoCAD 열기/닫기 로직 변경 없음.
+- 이전처럼 존재하지 않는 품번을 DWG 파일명으로 만들어 넣지 않음.
+
+[신규 결과]
+CAD_RESULT/RUNS/최신 실행폴더/DRAWING_NUMBER_HEADER_NEARBY.csv
+이 파일은 목표 좌표 X±80, Y±65 내에서 이미 수집한 텍스트를
+번호 형식으로 제한하기 전에 기록함.
+주요 열:
+drawing,header_x,header_y,target_x,target_y,candidate_text,
+insertion_x,insertion_y,alignment_x,alignment_y,
+chosen_x,chosen_y,coordinate_type,dx,dy,distance,
+entity_type,space,selection_status,exclusion_reason
+- SELECTED: 품번으로 선택됨
+- EXCLUDED + TITLE_LABEL: 표제 텍스트라서 제외
+- EXCLUDED + OUTSIDE_SEARCH_WINDOW: 진단범위 내이나 검색범위 밖
+- REVIEW + NO_VALID_TEXT_NEAR_TARGET: 검색할 유효 문자가 없었음
+- REVIEW + NO_SCANNED_CANDIDATES: 스캔된 텍스트 자체가 진단범위에 없었음
+- REVIEW + AMBIGUOUS_NEAR_EQUAL_DISTANCE: 서로 다른 후보가 비슷하게 가까움
+
+[전체 소스 파일]
+01_cadpart_v03_전체소스.txt       → cadpart_v03.py
+02_cadpart_hierarchy_v01_전체소스.txt → cadpart_hierarchy_v01.py
+03_사용안내.txt                 → 이 안내서
+
+[실행 순서]
+1. 기존 정상 결과 및 .py 파일 백업
+2. 승인된 방식으로 TXT 전체 소스를 사내 반입 후 .py 파일 전체 교체.
+   기존 코드 뒤에 덧붙이지 말 것.
+3. 도면 없이 문법 검사:
+   python -m py_compile cadpart_v03.py
+   python -m py_compile cadpart_hierarchy_v01.py
+4. 가상좌표 자체 검사:
+   python cadpart_v03.py --selftest
+   기대 문구: V0.7.20|HEADER_MINUS50_DIAGNOSTICS|PASS
+5. AutoCAD 2019을 실행한 상태에서:
+   python cadpart_v03.py
+   python cadpart_hierarchy_v01.py
+
+[주요 결과]
+DRAWING_TITLE_RESULTS.csv
+  drawing_number_header_x/y
+  part_target_x/y, number_x/y
+  drawing_part_name, drawing_part_number, number_status
+DRAWING_NUMBER_HEADER_NEARBY.csv [이번 신규 진단]
+BOM_ROWS_CANDIDATES.csv [기존]
+DIRECT_LINK_CANDIDATES_V072.csv [기존]
+BOM_HIERARCHY_V0720.xlsx
+BOM_HIERARCHY_V0720.csv
+HIERARCHY_SUMMARY_V0720.json
+
+[현장 검증]
+- DWG 읽기 수와 BOM_ROWS_CANDIDATES.csv 행 수가 V0.7.7과 비교해
+  감소하지 않았는지 먼저 확인.
+- HEADER_RESULTS.csv에서 도면번호_x/y와
+  DRAWING_TITLE_RESULTS.csv의 part_target_x/y를 직접 대조.
+- DRAWING_NUMBER_HEADER_NEARBY.csv에서 해당 품번 문자가
+  EXCLUDED / SELECTED / 아예 없는지 확인.
+- alignment_x/y가 생성되면 insertion_x/y와 차이가 있는지 확인.
+- 실제 도면 일부 품번의 문자 좌표가 (도면번호 X, Y−50)에서
+  멀다면 좌표 기준 자체가 그 도면에 적용되지 않는 것임.
+  그 결과로만 다음 보정을 결정.
+
+[보안 및 상태]
+실제 사내 DWG, 실제 품번, 작업결과 CSV/XLSX를 PUBLIC GitHub에 올리지 말 것.
+V0.7.20은 코드 등록/정적 비교 후 배포한 것으로 74개 내부 DWG에 대한
+실제 AutoCAD 검증은 아직 수행되지 않음.
