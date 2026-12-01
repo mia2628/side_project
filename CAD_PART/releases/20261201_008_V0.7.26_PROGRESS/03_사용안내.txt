@@ -1,0 +1,73 @@
+CAD-PART V0.7.26 | 2026-12-01 | 실시간 PowerShell 진행률 + 안전한 소스 읽기 1회
+기준: V0.7.25 (COM_CACHE) / 변경 후 추출 알고리즘 동일
+
+[이번 변경은 두 가지만]
+1. PowerShell에 현재 도면 진행 수 / 전체 DWG 수 / 누적 품목 후보 /
+   경과시간 / 예상 남은시간을 실시간으로 출력함.
+   시작, 각 DWG 시작, 각 DWG 처리(및 닫기) 완료, 전체 스캔 종료,
+   품목 중복정리 완료, 부모-자식 관계 분석 단계에서 출력.
+   print(...,flush=True)를 사용하여 PowerShell에서 즉시 보이게 함.
+2. 실행 시작 시 자기 Python 소스를 integrity + SHA256 확인용으로
+   별도 두 번 읽던 것을 read_bytes() 한 번만 실행하여 재사용.
+   소스 검사 결과/해시 값은 기존과 같음.
+   실제 AutoCAD COM 조회, 고정 지연, 대기시간, 재시도는 바꾸지 않음.
+
+[출력 예시 — 가상의 실행 수치]
+V0.7.26|진행 0/74 DWG|도면 읽기 시작|누적 품목후보 0개|경과 0분 00초|예상 남은 계산 중
+V0.7.26|진행 12/74 DWG|DWG 12/74 처리 완료|누적 품목후보 65개|경과 2분 40초|예상 남은 13분 47초
+V0.7.26|진행 74/74 DWG|전체 DWG 스캔 완료, 최종 품목 정리 중|누적 품목후보 410개|경과 15분 20초|예상 남은 0분 00초
+※ 위 숫자는 모두 설명용 예시로, 실제 처리속도·건수는 사내 실행으로 확인.
+
+[중요한 해석]
+- 전체 도면 수는 실행 전에 입력 CAD_INPUT에서 계산할 수 있음.
+- 전체 최종 부품 수는 DWG 스캔 및 중복정리 후에만 확정 가능.
+- '누적 품목후보'는 진행 중 카운트이며 최종 SUMMARY.json의
+  part_row_candidates와 일시적으로 차이 날 수 있음.
+- ETA는 경과시간/완료 DWG 수 × 남은 DWG 수. 도면 크기가 다르거나
+  최종 처리 단계가 남은 경우 실제 시간과 차이 날 수 있음.
+- "현재 진행 중"이라는 메시지가 보여도 특정 DWG가 복잡하면
+  해당 DWG 내부 COM 스캔 중 장시간 화면이 멈춘 듯 보일 수 있음.
+- 실제 도면명과 품번은 진행 메시지에 표시하지 않음.
+
+[완전히 유지하는 기능]
+V0.7.25까지 정상 확인한 기존 기능 전체:
+- '부품목록' 앵커, 다섯 헤더, 다중표/병합셀/선분 소유 영역
+- 저항기 rc2012/rc2013/rc2014와 코팅액 rok 중복 제거
+- 도면 자신의 품명·품번 (TEXT GetBoundingBox, 도면번호 헤더 Y−50)
+- 직속 부모/자식 연결, 계층형 BOM, Level별 음영색
+- AutoCAD COM 재시도, 시간 초과, 고정 sleep, 파일 입출력
+- V0.7.25 COM ObjectName 재사용 최적화
+- 원본 DWG 수정/저장하지 않음.
+
+[배포 3개 파일]
+01_cadpart_v03_전체소스.txt -> cadpart_v03.py
+02_cadpart_hierarchy_v01_전체소스.txt -> cadpart_hierarchy_v01.py
+03_사용안내.txt -> 본 파일
+
+[사내 실행]
+1. 기존 정상 버전 V0.7.25 .py와 CAD_RESULT/RUNS 폴더 백업.
+2. 회사 승인 방법으로 두 TXT 전체 소스를 반입하여 같은 .py로 전체 교체.
+   이전 파일 끝에 추가하지 말 것.
+3. 문법 검사:
+   python -m py_compile cadpart_v03.py
+   python -m py_compile cadpart_hierarchy_v01.py
+4. 가상 자체 테스트:
+   python cadpart_v03.py --selftest
+5. 실제 실행:
+   python cadpart_v03.py
+   python cadpart_hierarchy_v01.py
+
+[결과 및 회귀 비교]
+CAD_RESULT/RUNS/최신 실행폴더/
+SUMMARY.json → elapsed_seconds, dwg_files, scan_success_drawings,
+part_row_candidates, scan_busy_drawings 및 연결 후보 수.
+BOM_ROWS_CANDIDATES.csv / DIRECT_LINK_CANDIDATES_V072.csv /
+DRAWING_TITLE_RESULTS.csv를 기존 V0.7.25와 비교하여 정확도 동일성 검증.
+계층형 엑셀은 BOM_HIERARCHY_V0726.xlsx로 생성됨.
+
+[한계]
+소스 파일을 한 번만 읽는 개선은 작고, 실제 전체 시간의 큰 비중이
+AutoCAD COM/DWG 처리라면 총 실행시간은 거의 같을 수도 있습니다.
+로그 출력은 진행 가시성을 개선하지만 COM 스캔을 더 빠르게 하진 않음.
+기존 경로와 출력 건수는 사내 AutoCAD 2019에서 검증 전.
+회사 DWG/품번/실제 CSV/XLSX는 공개 GitHub에 올리지 말 것.
