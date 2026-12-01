@@ -1012,8 +1012,8 @@ def geometry_owner_rows(texts,segments,header,source_rows,table_id):
         for obj in sorted(tokens,key=lambda o:(-float(o["y"]),float(o["x"]))):
             for part in _part_fragments(obj):
                 normalized=_part_norm(part)
-                if not normalized or part in HEADERS or
-                    item_number(part) is not None:
+                if (not normalized or part in HEADERS or
+                        item_number(part) is not None):
                     continue
                 if normalized in seen:
                     continue
