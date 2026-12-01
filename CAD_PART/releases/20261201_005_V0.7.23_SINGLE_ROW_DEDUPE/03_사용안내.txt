@@ -1,0 +1,80 @@
+CAD-PART V0.7.23 | 2026-12-01 | 단일 품목 중복 제거만 수정
+
+[기준]
+작동 확인된 V0.7.22 전체 소스 기반.
+V0.7.21 MID-FIX는 별도 체크포인트로 원형 보존:
+  CAD_PART/checkpoints/20261201_V0.7.21_MID_FIX/
+V0.7.22의 가로선 기반 병합 셀 복수 부품번호 추출은 정상 작동하므로
+관련 코드와 결과를 변경하지 않음.
+
+[현장 보고 문제]
+'저항기' item_no=3: rc2012, rc2013, rc2014 정확히 3건 성공
+'코팅액' item_no=2: rok 실제 1건인데 rc2013/rc2014 복구 행과
+연동되어 코팅액이 총 3건 추출됨.
+
+[이번 수정은 딱 한 곳]
+geometry_owner_rows() 내부의 단일 부품번호 행(len(found)==1) 처리.
+이전 V0.7.22는 기존 행이 세 건이어도 전부 유지했기 때문에
+병합복구에서 생성된 rok 중복이 남을 수 있었음.
+V0.7.23은 아래 네 조건이 동시에 충족될 때만 중복 후보를 제거:
+  (1) 온전한 표 폭 가로선의 상하 경계가 명확히 확인됨
+  (2) 해당 품목의 부품번호 열에는 실제 다른 ID가 아니라 단 하나의
+      유일한 ID가 문자 객체로 확인됨
+  (3) 기존 해당 품목의 후보 행이 두 개 이상 존재함
+  (4) 실제 ID와 정확히 일치하는 기존 추출 행이 있음
+이 경우 그 ID를 대표하는 기존 행 1건만 보존.
+대표 행은 가능한 한 원본 PRIMARY/MERGED_NAME 행 우선,
+MERGED_LOWER_RECOVERY는 후순위.
+실제 품번 문자열이 다르거나 행 경계가 불명확한 경우에는 임의로
+병합/제거하지 않고 기존 V0.7.22 결과 유지.
+
+[변경하지 않은 부분]
+- 저항기처럼 2개 이상 부품번호가 있는 병합 품목의 추출 로직
+- '부품목록' 앵커와 5개 헤더 인식
+- 품명/품목수량 및 부품번호 원본 텍스트 수집
+- 도면 자체 품번: '도면번호' 헤더에서 Y-50,
+  TEXT GetBoundingBox를 사용하는 V0.7.21 로직
+- 도면 간 직속 부모/자식 연결, Level별 색상 및 계층형 엑셀
+- 기존 AutoCAD COM 재시도/속도/파일명/입력출력 폴더
+- 도면의 원본 DWG 저장 금지
+
+[전체 파일]
+01_cadpart_v03_전체소스.txt → cadpart_v03.py
+02_cadpart_hierarchy_v01_전체소스.txt → cadpart_hierarchy_v01.py
+03_사용안내.txt → 본 안내
+
+[실행]
+기존 V0.7.22 .py와 CAD_RESULT/RUNS 폴더를 백업한 뒤 승인된
+방식으로 TXT 전체 소스로 교체. 기존 코드 아래에 붙이지 말 것.
+1. python -m py_compile cadpart_v03.py
+2. python -m py_compile cadpart_hierarchy_v01.py
+3. python cadpart_v03.py --selftest
+   예상: V0.7.23|GEOMETRY_ROW_TEST|PASS
+   추가 회귀검사: 의도적으로 중복된 rok 행 2건을 넣고,
+   rc2012/rc2013/rc2014 세 품번 및 rok 한 건을 확인
+4. python cadpart_v03.py
+5. python cadpart_hierarchy_v01.py
+
+[결과 검사]
+CAD_RESULT/RUNS/최신실행번호/
+- GEOMETRY_ROW_OWNERSHIP.csv
+  GEOM_SINGLE_DUPLICATES_REMOVED: 가로선이 보증하는 단일 품번 행
+  복수 후보 중복 정리가 실행된 기록.
+  'part_count' 열은 이 경우 제거한 기존 중복 후보 건수를 기록함.
+- BOM_ROWS_CANDIDATES.csv
+  item_no=3 저항기: rc2012/rc2013/rc2014 각 1건
+  item_no=2 코팅액: rok 정확히 1건
+- DIRECT_LINK_CANDIDATES_V072.csv: 기존 연결 유지
+- DRAWING_TITLE_RESULTS.csv: 도면 자체 품명/품번 유지
+- BOM_HIERARCHY_V0723.xlsx: 계층형 엑셀 및 음영색
+- BOM_HIERARCHY_V0723.csv
+- HIERARCHY_SUMMARY_V0723.json
+
+[주의]
+가로선 인식이 안 되거나 동일 품번이 다른 표/다른 원본 품목에서
+정상적으로 반복되면 임의로 전역 중복 제거하지 않음.
+만약 실제 중복이 남으면 GEOMETRY_ROW_OWNERSHIP.csv의 상태와
+BOM_ROWS_CANDIDATES.csv의 source_kind/subrow_id/item_no를 보고
+원인을 좁혀야 함. 정상 부품까지 없애는 전역 dedupe 금지.
+현장 AutoCAD 2019/74개 DWG에서의 직접 검증은 아직 시행하지 못함.
+사내 DWG, 실제 품번 및 결과를 공개 GitHub에 올리지 말 것.
