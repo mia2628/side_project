@@ -1,0 +1,1 @@
+User reported 2026-12-01: V0.7.43|DWG22|PASS|14.44S|DWG; scan average 17.237s. Single run; original source remains in 20261201_028_V0.7.43_BLOCK_REFERENCE_CACHE.
