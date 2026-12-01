@@ -1,0 +1,2 @@
+V0.7.45 WALL CLOCK PROFILE
+V0.7.44 그대로 유지, 측정만 추가. 기존 cadpart_parallel.py를 01 TXT로 교체. 나머지 MASTER/profiler 및 22 DWG 유지. CAD 작업 저장 후 모두 종료. python cadpart_parallel.py. BALANCE, PROFILE1, PROFILE2, PROFILE3, 최종 V0.7.45 총 5줄 전달. WALL_CLOCK_PROFILE.csv 및 PARALLEL_TIMING.csv 저장. SETUP/REPORT는 기존 속도 측정 범위 밖. SCAN_RECEIVE는 동시 처리 및 IPC 포함 벽시계 시간, DELIVERY_AVG는 작업 완료~부모 수신 지연(직렬화, 큐 대기 포함), 별도 합산 금지. CHECK는 측정 경계 오차. Python/AutoCAD 실환경 검증 미실시. 속도 개선 목적 아님. 7 CSV PASS 필수. 사내 자료 공개 금지.
