@@ -1,0 +1,83 @@
+CAD-PART V0.7.24 — COM 고정 대기만 단축한 속도 비교판 (2026-12-01)
+
+[안정 기준]
+V0.7.23 정상 동작 확인 버전:
+CAD_PART/releases/20261201_005_V0.7.23_SINGLE_ROW_DEDUPE/
+V0.7.21 MID-FIX 원본 또한 checkpoints 폴더에 보존.
+이번 수정판은 V0.7.23 전체 코드를 복사하여 정상 성공 경로에서
+도면 열기/닫기 직후 고정 시간 sleep 두 곳만 줄임.
+
+[실제 수정값 — 그 외 속도/알고리즘 코드 무변경]
+1. DWG 열기 성공 후, SCAN 시작 전:
+   time.sleep(0.75)  -> time.sleep(0.40)
+2. 스크립트에서 연 DWG 닫기 성공 후, 다음 도면으로 진행 전:
+   time.sleep(0.55)  -> time.sleep(0.30)
+
+[절대 변경하지 않은 것]
+- 모든 부품목록 TEXT/MTEXT/ATTRIB·가로선/폴리라인 스캔 방법
+- 실제 가로선에 따른 병합 저항기 rc2012/rc2013/rc2014 3건 추출
+- 코팅액 rok 1건만 유지하는 V0.7.23 개선
+- BOM 5개 헤더, 좌측표, 병합행, 중복 필터, 추출 수량·품목 구조
+- 도면 자체 품명 및 품번의 '도면번호 헤더 Y-50 / TEXT GetBoundingBox'
+- 직속 부모/자식 후보 매칭과 계층형 엑셀 Level별 음영색
+- COM_BUSY 시 0.3초 대기 / 전체 요청 20초 타임아웃
+- Documents.Open 실패 시 최대 3회 호출, 1초/2초 재시도 대기
+- SCAN E31 오류 시 원래의 재스캔 1.4초 대기
+- E31 일시 바쁨 오류 시 추가 안정화 대기 2.0초
+- COM 예외 및 OPEN 실패 핸들링
+- 입력 폴더 CAD_INPUT, 출력 CAD_RESULT/RUNS, 파일명 등
+
+[속도 기대값]
+기존 정상 성공 경로 고정 대기 1.30초/DWG → 새 설정 0.70초/DWG.
+74개 도면을 각각 새로 열고 닫는 경우 이론상 총 44.4초 대기 절약.
+실제 처리시간은 DWG 크기, COM 객체 조회 수, AutoCAD 준비 상태,
+재시도 횟수 등에 좌우되며 보장된 속도 개선 수치는 아님.
+일부 PC에서는 대기를 줄이면 COM 바쁨 재시도가 늘 수 있음.
+그 경우 바로 기존 V0.7.23을 다시 사용해야 함.
+
+[파일]
+01_cadpart_v03_전체소스.txt → cadpart_v03.py
+02_cadpart_hierarchy_v01_전체소스.txt → cadpart_hierarchy_v01.py
+03_사용안내.txt → 이 안내
+
+[실행 순서]
+1. 기존 V0.7.23 두 .py 파일 및 CAD_RESULT/RUNS 실행 결과 백업.
+2. 회사 승인된 반입 절차로 새 두 TXT를 준비하고 전체 내용 교체.
+   이전 파일 아래에 덧붙이지 말 것.
+3. 문법 확인:
+   python -m py_compile cadpart_v03.py
+   python -m py_compile cadpart_hierarchy_v01.py
+4. 가상 자체검사:
+   python cadpart_v03.py --selftest
+   예상: V0.7.24|GEOMETRY_ROW_TEST|PASS
+5. AutoCAD 2019 열고 동일한 시험 도면 집합(CAD_INPUT)으로:
+   python cadpart_v03.py
+   python cadpart_hierarchy_v01.py
+
+[비교 방법]
+같은 PC/AutoCAD 세션, 똑같은 74개 DWG를 사용해 각각 실행.
+이전 V0.7.23 실행 폴더 SUMMARY.json과 새 V0.7.24의
+elapsed_seconds, dwg_files, scan_success_drawings,
+part_row_candidates, normalized_link_candidates,
+embedded_link_review, scan_busy_drawings를 비교.
+원본 및 결과 CSV를 보안이 허용하는 범위에서 사내에서만 비교.
+V0.7.24의 BOM_ROWS_CANDIDATES.csv와 DIRECT_LINK_CANDIDATES_V072.csv,
+DRAWING_TITLE_RESULTS.csv가 이전 결과와 동일한지 검증할 것.
+순서/행과 경로 등 실행별 달라질 수 있는 필드는 별도 구분.
+N01/E52 등 기존 경고코드와 행수를 비교하여 악화 여부 확인.
+
+[결과 파일]
+CAD_RESULT/RUNS/최신실행번호/
+BOM_ROWS_CANDIDATES.csv
+GEOMETRY_ROW_OWNERSHIP.csv
+DRAWING_TITLE_RESULTS.csv
+DIRECT_LINK_CANDIDATES_V072.csv
+BOM_HIERARCHY_V0724.xlsx
+BOM_HIERARCHY_V0724.csv
+HIERARCHY_SUMMARY_V0724.json
+SUMMARY.json (elapsed_seconds 등)
+
+[안전·보안]
+실제 DWG/품번/회사 경로/실결과를 공개 GitHub에 업로드 금지.
+GitHub 코드 비교를 통해 두 고정 대기 이외 추출 관련 로직 불변 확인.
+AutoCAD 2019 사내 74개 DWG 실행 전이며 속도와 정확도 모두 현장 검증 필요.
