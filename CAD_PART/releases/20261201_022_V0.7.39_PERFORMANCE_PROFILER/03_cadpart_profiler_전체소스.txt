@@ -1,0 +1,105 @@
+# -*- coding: utf-8 -*-
+"""V0.7.39 external profiler. No modifications to master source."""
+import cProfile
+import pstats
+import csv
+import json
+import hashlib
+import sys
+import time
+import runpy
+from pathlib import Path
+from collections import Counter, defaultdict
+
+ROOT=Path(__file__).resolve().parent
+RUNS=ROOT/"CAD_RESULT"/"RUNS"
+MASTER=ROOT/"cadpart_v03.py"
+HIER=ROOT/"cadpart_hierarchy_v01.py"
+BASE=ROOT/"CAD_RESULT"/"PROFILE_BASELINE_V0739.txt"
+FILES=("DRAWING_NODES.csv","BOM_ROWS_CANDIDATES.csv",
+       "DRAWING_TITLE_RESULTS.csv","DIRECT_BOM_OCCURRENCES.csv",
+       "DIRECT_DRAWING_LINKS.csv","DIRECT_LINK_CANDIDATES_V072.csv",
+       "BOM_HIERARCHY_V0738.csv")
+def complete_runs():
+    return sorted((p for p in RUNS.iterdir() if p.is_dir() and
+                   all((p/f).is_file() for f in FILES)),key=lambda p:p.name)
+def read(path):
+    with path.open(encoding="utf-8-sig",newline="") as f:
+        reader=csv.DictReader(f)
+        return tuple(reader.fieldnames or ()),Counter(tuple(row.get(k,"") for k in reader.fieldnames) for row in reader)
+def compare(base,new):
+    rows=[]
+    for f in FILES:
+        a,ac=read(base/f); b,bc=read(new/f)
+        missing=sum((ac-bc).values()); extra=sum((bc-ac).values())
+        rows.append(dict(file=f,baseline_rows=sum(ac.values()),new_rows=sum(bc.values()),
+                         missing=missing,extra=extra,status="PASS" if a==b and not missing and not extra else "FAIL"))
+    return rows
+def execute(path,args,prof=None):
+    old=sys.argv[:]
+    sys.argv=[str(path)]+args
+    try:
+        try:
+            if prof: prof.runcall(runpy.run_path,str(path),run_name="__main__")
+            else: runpy.run_path(str(path),run_name="__main__")
+        except SystemExit as e:
+            if e.code not in (None,0): raise RuntimeError(path.name+" exit "+str(e.code))
+    finally:
+        sys.argv=old
+def main():
+    if not MASTER.is_file() or not HIER.is_file(): raise RuntimeError("Missing master files")
+    if not BASE.exists():
+        runs=complete_runs()
+        if not runs: raise RuntimeError("No complete V0.7.38 baseline")
+        print("Select verified baseline folder:")
+        for i,r in enumerate(runs,1): print(i,r.name)
+        i=int(input("Baseline number: "))
+        if not 1<=i<=len(runs): raise ValueError("Invalid baseline")
+        BASE.write_text(runs[i-1].name,encoding="utf-8")
+    base=RUNS/BASE.read_text(encoding="utf-8").strip()
+    if not all((base/f).is_file() for f in FILES): raise RuntimeError("Baseline incomplete")
+    before={p.name for p in RUNS.iterdir()}
+    prof=cProfile.Profile()
+    hashes={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in (MASTER,HIER)}
+    t=time.perf_counter()
+    execute(MASTER,["--no-cache"],prof)
+    extraction=time.perf_counter()-t
+    newdirs=[p for p in RUNS.iterdir() if p.is_dir() and p.name not in before]
+    if len(newdirs)!=1: raise RuntimeError("Expected exactly one new run")
+    new=newdirs[0]
+    # Hierarchy selects newest complete extraction; refuse concurrent runs.
+    required=FILES[:1]+("DIRECT_BOM_OCCURRENCES.csv","DIRECT_LINK_CANDIDATES_V072.csv")
+    candidates=[p for p in RUNS.iterdir() if p.is_dir() and all((p/f).is_file() for f in required)]
+    if max(candidates,key=lambda p:p.name)!=new: raise RuntimeError("New run not latest")
+    t=time.perf_counter()
+    execute(HIER,[])
+    hierarchy=time.perf_counter()-t
+    results=compare(base,new)
+    with (new/"PROFILE_COMPARE.csv").open("w",encoding="utf-8-sig",newline="") as f:
+        w=csv.DictWriter(f,fieldnames=list(results[0]));w.writeheader();w.writerows(results)
+    prof.dump_stats(str(new/"PROFILE_RAW.prof"))
+    stats=pstats.Stats(prof)
+    with (new/"PROFILE_FUNCTIONS.csv").open("w",encoding="utf-8-sig",newline="") as f:
+        w=csv.writer(f);w.writerow(["module","line","function","primitive_calls","calls","self_seconds","cumulative_seconds"])
+        for (file,line,name),(cc,nc,tt,ct,_) in sorted(stats.stats.items(),key=lambda x:-x[1][3]):
+            w.writerow([Path(file).name,line,name,cc,nc,round(tt,6),round(ct,6)])
+    stages=defaultdict(float)
+    with (new/"TRANSITION_TIMING.csv").open(encoding="utf-8-sig",newline="") as f:
+        for row in csv.DictReader(f): stages[row["stage"]]+=float(row["seconds"])
+    with (new/"PROFILE_STAGES.csv").open("w",encoding="utf-8-sig",newline="") as f:
+        w=csv.writer(f);w.writerow(["stage","seconds"])
+        w.writerows(sorted(stages.items(),key=lambda x:-x[1]))
+    _,nodes=read(new/"DRAWING_NODES.csv")
+    n=sum(nodes.values())
+    unchanged=all(hashlib.sha256(p.read_bytes()).hexdigest()==hashes[p.name] for p in (MASTER,HIER))
+    ok=unchanged and all(r["status"]=="PASS" for r in results) and n>0
+    report=dict(version="0.7.39",baseline=base.name,run=new.name,drawings=n,
+                extraction_profiled_seconds=extraction,hierarchy_seconds=hierarchy,
+                seconds_per_dwg=(extraction+hierarchy)/max(n,1),source_hashes=hashes,
+                source_unchanged=unchanged,comparison=results,status="PASS" if ok else "FAIL",
+                note="Profiled time includes instrumentation; cumulative function times overlap.")
+    (new/"PROFILE_SUMMARY.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+    print("V0.7.39|DWG%d|%s|%.2fs/DWG"%(n,report["status"],report["seconds_per_dwg"]))
+    return 0 if ok else 1
+if __name__=="__main__":
+    sys.exit(main())
