@@ -1,0 +1,73 @@
+CAD-PART V0.7.21 | 2026-12-01 | 도면번호 헤더 Y-50 / TEXT 실제 표시 영역 검사
+
+[이번에 확정한 추출 기준]
+기존 정상 V0.7.7에서 이미 찾는 부품목록표의 5번째 헤더 '도면번호'의
+실제 인식 좌표를 사용합니다.
+part_target_x = HEADER_RESULTS.csv의 도면번호_x
+part_target_y = HEADER_RESULTS.csv의 도면번호_y - 50
+다른 좌표로 옮기지 않습니다.
+
+[바뀐 점]
+- V0.7.20의 삽입점/정렬점 진단에 더해, 숫자가 포함된 짧은
+  AcDbText 객체의 GetBoundingBox()를 호출합니다.
+- 삽입점과 목표 좌표가 떨어져 있더라도 TEXT가 실제 표시되는
+  경계 상자 내부 또는 가장자리 ±1.5 도면단위에 목표점이 위치하면
+  그 객체의 TextString을 우선 후보로 사용합니다.
+- 여러 다른 품번의 표시 영역이 동시에 겹치면 검토 상태로 남깁니다.
+- 표시 영역이 제공되지 않는 객체는 기존의 삽입점/정렬점 검색을
+  검토용 대체 경로로 사용합니다. 해당 결과는 REVIEW_FALLBACK_POINT.
+- 값이 없으면 NOT_FOUND로 기록하며 품번을 임의 생성하지 않습니다.
+- 도번, 도면크기, 도면번호 등 표제 문자들은 번호로 쓰지 않습니다.
+- 새 BOX 메타데이터 조회 실패는 부품목록 추출 오류로 전파하지 않습니다.
+- 부품목록 추출용 기존 텍스트의 x/y, 헤더, 관계 연결 함수는 그대로 유지.
+
+[배포 전체 파일]
+01_cadpart_v03_전체소스.txt -> cadpart_v03.py
+02_cadpart_hierarchy_v01_전체소스.txt -> cadpart_hierarchy_v01.py
+03_사용안내.txt -> 이 파일
+기존 사용 중인 두 .py 파일과 CAD_RESULT/RUNS를 백업한 후
+승인된 방식으로 전체 소스를 교체하세요. 기존 파일 아래에 붙이지 말 것.
+
+[오프라인 검사]
+python -m py_compile cadpart_v03.py
+python -m py_compile cadpart_hierarchy_v01.py
+python cadpart_v03.py --selftest
+예상: V0.7.21|HEADER_BBOX_TESTS|PASS
+주의: 이 표시는 가상 텍스트 객체의 로직 검사이지 실제 AutoCAD
+GetBoundingBox 연동 성공을 증명하는 것은 아닙니다.
+
+[실도면 실행]
+AutoCAD 2019를 열고 도면 한 개로 먼저 시험한 다음 전체 도면 테스트:
+python cadpart_v03.py
+python cadpart_hierarchy_v01.py
+
+[주요 산출물]
+CAD_RESULT/RUNS/최신실행폴더/
+- HEADER_RESULTS.csv : 도면번호_x, 도면번호_y
+- DRAWING_TITLE_RESULTS.csv : part_target_x/y, drawing_part_number,
+  number_x/y(실제 선택한 TEXT 삽입점), number_status
+- DRAWING_NUMBER_HEADER_NEARBY.csv : 각 문자 후보 좌표 및
+  bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y,
+  coordinate_type (BBOX_CONTAINS_TARGET / INSERTION / ALIGNMENT),
+  selection_status, exclusion_reason
+- BOM_ROWS_CANDIDATES.csv : 부품목록 행
+- DIRECT_LINK_CANDIDATES_V072.csv : 상하위 관계 후보
+- BOM_HIERARCHY_V0721.xlsx : 계층형 엑셀 및 Level별 음영색
+- BOM_HIERARCHY_V0721.csv
+- HIERARCHY_SUMMARY_V0721.json
+
+[판정 기준]
+number_status=FOUND_BBOX이면 실제 표시 영역 기준으로 선택한 번호.
+number_status=REVIEW_FALLBACK_POINT이면 문자 삽입점/정렬점만
+가까워서 아직 검토가 필요한 결과.
+NOT_FOUND이면 추정하지 않고 공란 처리.
+기존 부품목록 추출 행수와 부모/자식 연결 수가 V0.7.7과 같은지 대조하세요.
+도면 한 개라도 품번이 미검출되면 DRAWING_NUMBER_HEADER_NEARBY.csv의
+candidate_text / bbox_min_x/y / bbox_max_x/y / exclusion_reason을 확인하세요.
+
+[한계 및 보안]
+AcDbText 객체의 GetBoundingBox가 실제 환경에서 실패하거나 블록 안의
+좌표 변환 방식이 다르면 일부 번호는 여전히 누락될 수 있습니다.
+사내 실도면 실행은 이 환경에서 수행하지 못했고, 전체 소스의 Python
+실행도 사내 환경에서 검증되지 않았습니다.
+DWG 원본·실제 품번·작업 결과 및 사내 경로는 공개 GitHub에 올리지 마세요.
