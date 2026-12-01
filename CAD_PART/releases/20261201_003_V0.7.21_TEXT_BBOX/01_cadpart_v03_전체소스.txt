@@ -122,9 +122,9 @@ def collect(doc):
         # A TEXT object's visible geometry can be far from its InsertionPoint.
         # GetBoundingBox returns its displayed axis-aligned extent. Copy its
         # geometry as extra metadata; do NOT change the trusted BOM x/y.
-        if record["entity_type"]=="AcDbText":
+        if record["entity_type"]=="AcDbText" and len(val.strip())<=40 and any(c.isdigit() for c in val):
             try:
-                bounds=call(lambda: obj.GetBoundingBox(),"Text.GetBoundingBox",seconds=3)
+                bounds=obj.GetBoundingBox()
                 if bounds and len(bounds)==2:
                     lo,hi=bounds
                     corners=((lo[0],lo[1]),(lo[0],hi[1]),
