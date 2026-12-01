@@ -2078,7 +2078,9 @@ def main():
         elapsed=max(0.0,time.monotonic()-start_time)
         remaining=max(0,total_drawings-done)
         eta=int((elapsed/max(done,1))*remaining) if done else None
-        eta_text=("%d분 %02d초" % (eta//60,eta%60)) if eta is not None else "계산 중"
+        eta_text=("후처리 별도" if done>=total_drawings else
+                  ("%d분 %02d초" % (eta//60,eta%60)) if eta is not None
+                  else "계산 중")
         print("V0.7.26|진행 %d/%d DWG|%s|누적 품목후보 %d개|경과 %d분 %02d초|예상 남은 %s" %
               (done,total_drawings,phase,len(part_rows),
                int(elapsed)//60,int(elapsed)%60,eta_text),flush=True)
