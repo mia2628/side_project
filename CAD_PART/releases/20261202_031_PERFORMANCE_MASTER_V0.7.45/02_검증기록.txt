@@ -1,0 +1,1 @@
+User reported DWG22 PASS 11.83s/DWG; total 260.323s; START1 21.289, START2 21.800, SCAN_RECEIVE 216.583, scan_avg 15.732, worker loads 214.138/216.574. Single run, not independently reproduced.
