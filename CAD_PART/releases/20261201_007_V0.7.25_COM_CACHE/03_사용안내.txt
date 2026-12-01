@@ -1,0 +1,70 @@
+CAD-PART V0.7.25 — AutoCAD COM 중복 속성 조회 제거 (2026-12-01)
+
+[개발 기준]
+V0.7.24 전체 코드 기반. V0.7.23에서 정상 추출됐던 부품목록/도면번호/
+가로선 기반 병합부품/코팅액 중복제거/상하위 관계/색상 방식은 변경 없음.
+이번 개선은 고정 sleep 추가 감소가 아닌 실제 COM 왕복 횟수 감소.
+
+[변경점 (실질 변경 세 곳)]
+1) add_text(obj,space,mat,tag="text")에 선택적 인자 entity_kind=None 추가.
+2) scan()에서 이미 읽은 kind=prop(obj,"ObjectName","")을
+   add_text(obj,space,mat,entity_kind=kind) 형태로 전달.
+3) add_text()의 record["entity_type"] 기록에 그 기존 kind를 재사용.
+   속성이 전달되지 않은 블록 ATTRIB 등 기존 경로에서는 원래의
+   prop(obj,"ObjectName","") 호출을 유지하여 추출 변화 방지.
+
+즉 일반 AcDbText/AcDbMText/AcDbAttribute/AcDbAttributeDefinition마다
+동일 객체의 ObjectName을 두 번 COM 호출하던 것을 한 번 호출.
+값 자체, 필터, 좌표, 원래의 텍스트/선 수집 로직은 변경하지 않음.
+
+[그대로 유지]
+- DWG 열기 후 대기 0.40초, 닫기 후 대기 0.30초 (V0.7.24 동일)
+- COM 바쁨/E31/E33 재시도와 모든 복구 대기
+- AutoCAD 객체 반복 순서, ObjectName을 확인하는 기준
+- TEXT/MTEXT/블록 ATTRIB/XREF 취급, TEXT GetBoundingBox,
+  도면 자체 품번(도면번호 헤더 Y-50)
+- Line/Polyline 가로선 수집, rc2012/rc2013/rc2014 및 rok 중복 제거
+- BOM 5개 헤더, 다중표, 병합행, 이름/수량, 직속 관계 추출
+- 계층형 XLSX Level별 10색 음영
+
+[기대 효과 및 한계]
+COM은 속성 읽을 때도 AutoCAD 프로세스와 왕복 통신이 일어나므로
+중복 호출 1회/일반 텍스트 객체를 생략하면 대형 도면에서 이득 가능.
+실제 전체 시간에서 DWG Open/Close, 3D 형상, 객체 수, 선 구조,
+GetBoundingBox 호출이 차지하는 비율에 따라 개선은 적을 수 있음.
+공식 성능 측정 전 속도 향상률을 보장할 수 없음.
+대기 시간은 이미 V0.7.24 수준으로 단축된 그대로임.
+
+[GitHub 배포 파일]
+01_cadpart_v03_전체소스.txt -> 기존 파일명 cadpart_v03.py
+02_cadpart_hierarchy_v01_전체소스.txt -> 기존 파일명 cadpart_hierarchy_v01.py
+03_사용안내.txt -> 본 문서
+
+[사내 실행]
+1. 검증된 V0.7.23과 현재 V0.7.24 파일, CAD_RESULT/RUNS 기존 결과 백업.
+2. 승인된 방식으로 새 TXT 전체 소스 반입/전체 교체.
+3. python -m py_compile cadpart_v03.py
+4. python -m py_compile cadpart_hierarchy_v01.py
+5. python cadpart_v03.py --selftest
+6. python cadpart_v03.py
+7. python cadpart_hierarchy_v01.py
+
+[시간 및 회귀검증]
+동일한 입력 CAD_INPUT, 동일 PC/AutoCAD 조건에서
+V0.7.24와 V0.7.25의 최신 SUMMARY.json을 비교:
+- elapsed_seconds (총 처리 초)
+- scan_success_drawings, scan_busy_drawings
+- part_row_candidates, drawings_with_rows
+- normalized_link_candidates, embedded_link_review
+그리고 다음 실데이터의 동일성 확인:
+BOM_ROWS_CANDIDATES.csv
+DIRECT_LINK_CANDIDATES_V072.csv
+DRAWING_TITLE_RESULTS.csv
+GEOMETRY_ROW_OWNERSHIP.csv
+BOM_HIERARCHY_V0725.xlsx (V0.7.24 출력은 V0724).
+
+[보안/테스트]
+실제 DWG 및 사내 품번/CSV/XLSX는 공개 GitHub에 업로드 금지.
+GitHub 소스 비교는 완료했으나 사내 AutoCAD 2019 74개 도면으로
+성능 및 정확도 재현 실험은 수행하지 못했음.
+추출 결과가 다르거나 E31/E33 증가 시 기존 V0.7.24로 복귀.
