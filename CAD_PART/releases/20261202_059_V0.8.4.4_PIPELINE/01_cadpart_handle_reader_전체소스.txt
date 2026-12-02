@@ -355,7 +355,7 @@ def main():
         old=existing_pids()
         core_start=time.perf_counter()
         futures=[pool.submit(export,item,folder) for item in items]
-         app=None; doc=None; owned=False
+        app=None; doc=None; owned=False
         snapshots={}; methods=Counter(); got=exact=unique=0; opening=lookup=closing=0.
         pythoncom.CoInitialize()
         t=time.perf_counter()
