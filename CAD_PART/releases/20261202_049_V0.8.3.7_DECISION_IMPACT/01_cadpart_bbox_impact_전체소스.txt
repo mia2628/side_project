@@ -1,0 +1,139 @@
+# -*- coding: utf-8 -*-
+"""Offline controlled ablation; experimental outputs never certified."""
+import sys, json, hashlib, time, copy, contextlib
+from pathlib import Path
+from collections import Counter
+import cadpart as master
+import cadpart_hierarchy as hierarchy
+import cadpart_profiler as verifier
+ROOT=Path(__file__).resolve().parent
+OUT=ROOT/"CAD_RESULT"
+V="V0.8.3.7"
+def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+def load(p): return json.loads(p.read_text(encoding="utf-8"))
+def key(v):
+    if isinstance(v,float): return round(v,6)
+    if isinstance(v,dict): return tuple(sorted((k,key(x)) for k,x in v.items()))
+    if isinstance(v,(list,tuple)): return tuple(map(key,v))
+    return v
+def basic(x): return {k:v for k,v in x.items() if not k.startswith("bbox_")}
+def replay(label,snapshots,runs,base):
+    source=(ROOT/"cadpart.py").read_text(encoding="utf-8-sig")
+    # Adapt only orchestration: skip COM startup, visibility and open/scan.
+    # All original extraction and graph functions are compiled unchanged.
+    a=source.index("    if not is_demo:\n        try:\n            import pythoncom, win32com.client",source.index("def main():"))
+    b=source.index("    details=[];",a)
+    source=source[:a]+"    acad=None\n"+source[b:]
+    a=source.index("    if not is_demo:\n        # Hide only",source.index("def main():"))
+    b=source.index("    def stage_report",a)
+    source=source[:a]+source[b:]
+    a=source.index('            else:\n                stage = "OPEN_METHOD"',source.index("    for index, path in enumerate(files"))
+    b=source.index("            scan_success_drawings += 1",a)
+    source=source[:a]+'''            else:
+                stage_report(index,"PARALLEL_REPLAY")
+                texts,counts,issues,edges,packed=_SNAPSHOTS[index]
+                globals()["CADPART_HORIZONTAL_SEGMENTS"]=edges
+                globals()["_PRE_SCAN_ANALYSIS"]=None
+                if packed is not None:
+                    anchors,headers,evidence,checks=packed
+                    globals()["_PRE_SCAN_ANALYSIS"]=(texts,anchors,headers,evidence,{id(headers[j]):v for j,v in checks})
+'''+source[b:]
+    # Original source integrity check reads actual untouched master file.
+    env={"__name__":"cadpart_parallel_replay","__file__":str(ROOT/"cadpart.py"),"_SNAPSHOTS":snapshots}
+    before={p.name for p in runs.iterdir()}
+    exec(compile(source,str(ROOT/"cadpart.py"),"exec"),env)
+    
+    oldargs=sys.argv[:]
+    try:
+        sys.argv=[str(ROOT/"cadpart.py"),"--no-cache"]
+        import contextlib
+        with (ROOT/"CAD_RESULT"/("V0837_REPLAY_LOG_"+label+".txt")).open("w",encoding="utf-8") as log, contextlib.redirect_stdout(log):
+            if env["main"]()!=0: raise RuntimeError("Replay failed")
+        
+        newdirs=[p for p in runs.iterdir() if p.name not in before and p.is_dir()]
+        if len(newdirs)!=1: raise RuntimeError("Unexpected run count")
+        new=newdirs[0]
+        if max((p for p in runs.iterdir() if p.is_dir() and all((p/f).is_file() for f in hierarchy.REQUIRED)),key=lambda p:p.name)!=new: raise RuntimeError("Run selection mismatch")
+        
+        sys.argv=[str(ROOT/"cadpart_hierarchy.py")]
+        with (new/"HIERARCHY_LOG.txt").open("w",encoding="utf-8") as log, contextlib.redirect_stdout(log):
+            if hierarchy.main()!=0: raise RuntimeError("Hierarchy failed")
+        
+    finally:sys.argv=oldargs
+    rows=verifier.compare(base,new)
+    return rows,new.name
+
+def main():
+    import csv
+    baseline=OUT/(OUT/"RAW_BASELINE_V082.txt").read_text(encoding="utf-8").strip()
+    m=load(baseline/"manifest.json")
+    runs=OUT/"RUNS"
+    base=runs/(OUT/"PROFILE_BASELINE_V0739.txt").read_text(encoding="utf-8").strip()
+    prior=load(OUT/"REPORT_V08351.json")
+    if m["status"]!="PASS" or sha(ROOT/"cadpart.py")!=m["master_sha256"] or sha(ROOT/"cadpart_hierarchy.py")!=m["hierarchy_sha256"]: raise ValueError("MASTER_CHANGED")
+    paths=sorted((ROOT/"CAD_INPUT").rglob("*.dwg"),key=lambda p:str(p).casefold())
+    if len(paths)!=len(m["drawings"]): raise ValueError("INPUT_COUNT")
+    def csvrows(folder):
+        with (folder/"DRAWING_TITLE_RESULTS.csv").open(encoding="utf-8-sig",newline="") as f:
+            return list(csv.DictReader(f))
+    refrows=csvrows(base)
+    diffs={}
+    for label in ("NOBOX","CORE"):
+        other=csvrows(runs/prior[label]["run"])
+        aa=Counter(tuple(sorted(x.items())) for x in refrows)
+        bb=Counter(tuple(sorted(x.items())) for x in other)
+        diffs[label]=dict(missing=sum((aa-bb).values()),extra=sum((bb-aa).values()))
+    selected={}; hybrid={}; total=keep=amb=targets=0
+    for i,(p,item) in enumerate(zip(paths,m["drawings"]),1):
+        if item["index"]!=i or p!=ROOT/"CAD_INPUT"/item["relative_path"] or list(master._cache_fingerprint(p) or ())!=item["fingerprint"]: raise ValueError("INPUT_CHANGED")
+        ref=baseline/item["file"]
+        if sha(ref)!=item["sha256"]: raise ValueError("BASELINE_HASH")
+        a=load(ref); b=load(OUT/("RAW0831_%06d.json"%i))
+        if Counter(key(basic(x)) for x in a["texts"])!=Counter(key(basic(x)) for x in b["texts"]) or Counter(map(key,a["edges"]))!=Counter(map(key,b["edges"])) or a["counts"]!=b["counts"] or a["issues"]!=b["issues"]: raise ValueError("CORE_BASIC_DIFF")
+        texts=a["texts"]
+        anchors=master.find_target(texts)
+        headers,_=master.find_headers(texts,anchors)
+        # Use all valid header targets, not just selected title. Conservative
+        # candidate superset based on exact reference box overlap.
+        points=[]
+        for h in headers:
+            hx,hy=h.get("도면번호_x",""),h.get("도면번호_y","")
+            if hx=="" or hy=="": continue
+            points.append((round(float(hx),3),round(float(hy)+master.OWN_NUMBER_Y_FROM_DRAWING_HEADER,3)))
+        targets+=len(points)
+        multiplicity=Counter(key(basic(x)) for x in texts)
+        mapping={}; ts=[]
+        for x in texts:
+            y=basic(x)
+            keys=("bbox_min_x","bbox_min_y","bbox_max_x","bbox_max_y")
+            if all(k in x for k in keys):
+                total+=1
+                x0,y0,x1,y1=(float(x[k]) for k in keys)
+                needed=any(max(x0-tx,tx-x1,0)<=master.OWN_BBOX_TOL and max(y0-ty,ty-y1,0)<=master.OWN_BBOX_TOL for tx,ty in points)
+                if needed:
+                    keep+=1
+                    fields={k:v for k,v in x.items() if k.startswith("bbox_")}
+                    y.update(fields)
+                    k=key(basic(x))
+                    if multiplicity[k]!=1: amb+=1
+                    else: mapping[k]=fields
+            ts.append(y)
+        selected[i]=(ts,a["counts"],a["issues"],[tuple(e) for e in a["edges"]],None)
+        ht=[]
+        for x in b["texts"]:
+            y=basic(x); y.update(mapping.get(key(y),{})); ht.append(y)
+        hybrid[i]=(ht,b["counts"],b["issues"],[tuple(e) for e in b["edges"]],None)
+    results={}
+    for label,snap in (("OVERLAP",selected),("CORE_OVERLAP",hybrid)):
+        if label=="CORE_OVERLAP" and amb: break
+        time.sleep(1.1)
+        rows,run=replay(label,snap,runs,base)
+        n=sum(r["status"]=="PASS" for r in rows)
+        results[label]=dict(pass_count=n,total=len(verifier.FILES),rows=rows,run=run)
+        (runs/run/"EXPERIMENT_V0837.txt").write_text(label+" - NOT PRODUCTION",encoding="utf-8")
+    (OUT/"REPORT_V0837.json").write_text(json.dumps(dict(results=results,diffs=diffs,keep=keep,total=total,amb=amb,targets=targets),ensure_ascii=False,indent=2),encoding="utf-8")
+    def score(k): return str(results[k]["pass_count"])+"/"+str(results[k]["total"]) if k in results else "SKIP"
+    print(f"{V}|OVERLAP {score('OVERLAP')}|CORE {score('CORE_OVERLAP')}|KEEP {keep}/{total}|TARGET {targets}|AMB {amb}|TITLE_N {diffs['NOBOX']['missing']}/{diffs['NOBOX']['extra']}|TITLE_C {diffs['CORE']['missing']}/{diffs['CORE']['extra']}|INSTALL 0",flush=True)
+if __name__=="__main__":
+    try: main()
+    except Exception as e: print(f"{V}|FAIL|{type(e).__name__}|{e}",flush=True); sys.exit(1)
