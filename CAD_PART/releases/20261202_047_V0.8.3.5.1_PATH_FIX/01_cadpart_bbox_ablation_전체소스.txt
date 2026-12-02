@@ -1,0 +1,102 @@
+# -*- coding: utf-8 -*-
+"""Offline controlled ablation; experimental outputs never certified."""
+import sys, json, hashlib, time, copy, contextlib
+from pathlib import Path
+from collections import Counter
+import cadpart as master
+import cadpart_hierarchy as hierarchy
+import cadpart_profiler as verifier
+ROOT=Path(__file__).resolve().parent
+OUT=ROOT/"CAD_RESULT"
+V="V0.8.3.5.1"
+def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+def load(p): return json.loads(p.read_text(encoding="utf-8"))
+def key(v):
+    if isinstance(v,float): return round(v,6)
+    if isinstance(v,dict): return tuple(sorted((k,key(x)) for k,x in v.items()))
+    if isinstance(v,(list,tuple)): return tuple(map(key,v))
+    return v
+def basic(x): return {k:v for k,v in x.items() if not k.startswith("bbox_")}
+def replay(label,snapshots,runs,base):
+    source=(ROOT/"cadpart.py").read_text(encoding="utf-8-sig")
+    # Adapt only orchestration: skip COM startup, visibility and open/scan.
+    # All original extraction and graph functions are compiled unchanged.
+    a=source.index("    if not is_demo:\n        try:\n            import pythoncom, win32com.client",source.index("def main():"))
+    b=source.index("    details=[];",a)
+    source=source[:a]+"    acad=None\n"+source[b:]
+    a=source.index("    if not is_demo:\n        # Hide only",source.index("def main():"))
+    b=source.index("    def stage_report",a)
+    source=source[:a]+source[b:]
+    a=source.index('            else:\n                stage = "OPEN_METHOD"',source.index("    for index, path in enumerate(files"))
+    b=source.index("            scan_success_drawings += 1",a)
+    source=source[:a]+'''            else:
+                stage_report(index,"PARALLEL_REPLAY")
+                texts,counts,issues,edges,packed=_SNAPSHOTS[index]
+                globals()["CADPART_HORIZONTAL_SEGMENTS"]=edges
+                globals()["_PRE_SCAN_ANALYSIS"]=None
+                if packed is not None:
+                    anchors,headers,evidence,checks=packed
+                    globals()["_PRE_SCAN_ANALYSIS"]=(texts,anchors,headers,evidence,{id(headers[j]):v for j,v in checks})
+'''+source[b:]
+    # Original source integrity check reads actual untouched master file.
+    env={"__name__":"cadpart_parallel_replay","__file__":str(ROOT/"cadpart.py"),"_SNAPSHOTS":snapshots}
+    before={p.name for p in runs.iterdir()}
+    exec(compile(source,str(ROOT/"cadpart.py"),"exec"),env)
+    
+    oldargs=sys.argv[:]
+    try:
+        sys.argv=[str(ROOT/"cadpart.py"),"--no-cache"]
+        import contextlib
+        with (ROOT/"CAD_RESULT"/("V08351_REPLAY_LOG_"+label+".txt")).open("w",encoding="utf-8") as log, contextlib.redirect_stdout(log):
+            if env["main"]()!=0: raise RuntimeError("Replay failed")
+        
+        newdirs=[p for p in runs.iterdir() if p.name not in before and p.is_dir()]
+        if len(newdirs)!=1: raise RuntimeError("Unexpected run count")
+        new=newdirs[0]
+        if max((p for p in runs.iterdir() if p.is_dir() and all((p/f).is_file() for f in hierarchy.REQUIRED)),key=lambda p:p.name)!=new: raise RuntimeError("Run selection mismatch")
+        
+        sys.argv=[str(ROOT/"cadpart_hierarchy.py")]
+        with (new/"HIERARCHY_LOG.txt").open("w",encoding="utf-8") as log, contextlib.redirect_stdout(log):
+            if hierarchy.main()!=0: raise RuntimeError("Hierarchy failed")
+        
+    finally:sys.argv=oldargs
+    rows=verifier.compare(base,new)
+    return rows,new.name
+
+def main():
+    baseline=OUT/(OUT/"RAW_BASELINE_V082.txt").read_text(encoding="utf-8").strip()
+    m=load(baseline/"manifest.json")
+    runs=OUT/"RUNS"
+    base=runs/(OUT/"PROFILE_BASELINE_V0739.txt").read_text(encoding="utf-8").strip()
+    if m["status"]!="PASS" or sha(ROOT/"cadpart.py")!=m["master_sha256"] or sha(ROOT/"cadpart_hierarchy.py")!=m["hierarchy_sha256"]: raise ValueError("MASTER_CHANGED")
+    paths=sorted((ROOT/"CAD_INPUT").rglob("*.dwg"),key=lambda p:str(p).casefold())
+    if len(paths)!=len(m["drawings"]): raise ValueError("INPUT_COUNT")
+    report=load(OUT/"REPORT_V0831.json")
+    if len(report)!=len(paths) or any(r["status"] not in ("MATCH","DIFF") for r in report): raise ValueError("CORE_RUN_INCOMPLETE")
+    modes={k:{} for k in ("CONTROL","NOBOX","CORE")}
+    for i,(p,item) in enumerate(zip(paths,m["drawings"]),1):
+        if item["index"]!=i or p!=ROOT/"CAD_INPUT"/item["relative_path"] or list(master._cache_fingerprint(p) or ())!=item["fingerprint"]: raise ValueError("INPUT_CHANGED")
+        ref=baseline/item["file"]
+        if sha(ref)!=item["sha256"]: raise ValueError("BASELINE_HASH")
+        a=load(ref); b=load(OUT/("RAW0831_%06d.json"%i))
+        if Counter(key(basic(x)) for x in a["texts"])!=Counter(key(basic(x)) for x in b["texts"]) or Counter(map(key,a["edges"]))!=Counter(map(key,b["edges"])) or a["counts"]!=b["counts"] or a["issues"]!=b["issues"]: raise ValueError("CORE_BASIC_DIFF")
+        for label,record in (("CONTROL",a),("NOBOX",a),("CORE",b)):
+            texts=copy.deepcopy(record["texts"])
+            if label!="CONTROL": texts=[basic(x) for x in texts]
+            modes[label][i]=(texts,record["counts"],record["issues"],[tuple(e) for e in record["edges"]],None)
+    results={}
+    for label,snapshots in modes.items():
+        # Original master uses second-resolution run names; avoid collisions.
+        time.sleep(1.1)
+        rows,run=replay(label,snapshots,runs,base)
+        n=sum(r["status"]=="PASS" for r in rows)
+        results[label]=dict(pass_count=n,total=len(verifier.FILES),rows=rows,run=run)
+        # Mark experiment folders; they must not be used as production output.
+        (runs/run/"EXPERIMENT_V08351.txt").write_text(label+" - NOT PRODUCTION",encoding="utf-8")
+        if label=="CONTROL" and (n!=len(verifier.FILES) or len(rows)!=len(verifier.FILES)): break
+    (OUT/"REPORT_V08351.json").write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding="utf-8")
+    def score(k): return str(results[k]["pass_count"])+"/"+str(results[k]["total"]) if k in results else "SKIP"
+    print(f"{V}|DWG{len(paths)}|CONTROL {score('CONTROL')}|NOBOX {score('NOBOX')}|CORE {score('CORE')}|INSTALL 0",flush=True)
+if __name__=="__main__":
+    try: main()
+    except Exception as e: print(f"{V}|FAIL|{type(e).__name__}|{e}",flush=True); sys.exit(1)
