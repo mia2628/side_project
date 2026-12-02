@@ -1,0 +1,207 @@
+# -*- coding: utf-8 -*-
+"""Experimental native DXF entity reader. No external COM or installs."""
+import sys, os, json, hashlib, shutil, tempfile, subprocess, time, math, re
+from pathlib import Path
+from collections import Counter
+import cadpart as master
+ROOT=Path(__file__).resolve().parent
+OUT=ROOT/"CAD_RESULT"
+V="V0.8.3.1"
+# Export each block definition once, including model/paper spaces.
+# Native entget values are emitted as typed records, not evaluated in Python.
+LISP=r'''(progn
+(defun cp-val (v)
+ (cond ((= (type v) 'STR) (princ "S " cp-f) (prin1 v cp-f))
+       ((= (type v) 'INT) (princ "I " cp-f) (princ v cp-f))
+       ((= (type v) 'REAL) (princ "R " cp-f) (princ (rtos v 2 16) cp-f))
+       ((and (listp v) (numberp (car v))) (princ "P " cp-f) (foreach x v (princ (rtos x 2 16) cp-f) (princ " " cp-f)))
+       (T (princ "X" cp-f))))
+(defun cp-dump (e / d a)
+ (setq d (entget e))
+ (princ "\nE" cp-f)
+ (foreach a d (princ "\n" cp-f) (princ (car a) cp-f) (princ " " cp-f) (cp-val (cdr a)))
+ (princ "\nZ" cp-f))
+(setq cp-f (open "__OUTPUT__" "w"))
+(setvar "DIMZIN" 0)
+(setq cp-s (ssget "_X"))
+(setq cp-i 0)
+(princ "\nB \"__ROOT_ENTITIES__\"\nF 0" cp-f)
+(if cp-s (repeat (sslength cp-s)
+ (setq cp-e (ssname cp-s cp-i))
+ (cp-dump cp-e)
+ (if (and (= "INSERT" (cdr (assoc 0 (entget cp-e)))) (= 1 (cdr (assoc 66 (entget cp-e)))))
+  (progn (setq cp-a (entnext cp-e))
+   (while (and cp-a (= "ATTRIB" (cdr (assoc 0 (entget cp-a)))))
+    (cp-dump cp-a) (setq cp-a (entnext cp-a)))
+   (if (and cp-a (= "SEQEND" (cdr (assoc 0 (entget cp-a))))) (cp-dump cp-a))))
+ (setq cp-i (1+ cp-i))))
+(princ "\nQ" cp-f)
+(setq cp-b (tblnext "BLOCK" T))
+(while cp-b
+ (princ "\nB " cp-f) (prin1 (cdr (assoc 2 cp-b)) cp-f)
+ (princ "\nF " cp-f) (princ (cdr (assoc 70 cp-b)) cp-f)
+ (setq cp-e (cdr (assoc -2 cp-b)))
+ (while (and cp-e (/= "ENDBLK" (cdr (assoc 0 (entget cp-e)))))
+  (cp-dump cp-e) (setq cp-e (entnext cp-e)))
+ (princ "\nQ" cp-f)
+ (setq cp-b (tblnext "BLOCK")))
+(princ "\nCP083_END\n" cp-f) (close cp-f) (princ "\nCP083_OK") (princ))'''
+# Keep the expression inline, as in the successful V0.8.1 test.
+def unquote(s):
+    if not (s.startswith('"') and s.endswith('"')): raise ValueError("STRING")
+    # AutoLISP printer escapes quotes/backslashes and control characters.
+    return re.sub(r'\\(.)',lambda m:{"n":"\n","r":"\r","t":"\t","\\":"\\",'"':'"'}.get(m[1],m[0]),s[1:-1])
+def parse(path):
+    raw=path.read_bytes()
+    try: txt=raw.decode("utf-8-sig")
+    except UnicodeDecodeError: txt=raw.decode("mbcs",errors="strict")
+    blocks={}; current=None; entity=None; done=False
+    for line in txt.splitlines():
+        if line.startswith("B "):
+            name=unquote(line[2:]); current={"name":name,"flags":0,"entities":[]}; blocks[name.casefold()]=current
+        elif line.startswith("F "): current["flags"]=int(line[2:])
+        elif line=="E": entity=[]
+        elif line=="Z": current["entities"].append(entity); entity=None
+        elif line=="CP083_END": done=True
+        elif entity is not None:
+            k,typ,*rest=line.split(" ",2); v=rest[0] if rest else ""
+            if typ=="S": v=unquote(v)
+            elif typ=="I": v=int(v)
+            elif typ=="R": v=float(v)
+            elif typ=="P": v=tuple(map(float,v.split()))
+            else: continue
+            entity.append((int(k),v))
+    if not done: raise ValueError("INCOMPLETE_EXPORT")
+    return blocks
+def get(e,k,d=None): return next((v for n,v in e if n==k),d)
+def allv(e,k): return [v for n,v in e if n==k]
+class Collection(list):
+    @property
+    def Count(self): return len(self)
+    def Item(self,i):
+        if isinstance(i,str):
+            found=next((x for x in self if x.Name.casefold()==i.casefold()),None)
+            if found is None: raise KeyError("BLOCK_NOT_FOUND")
+            return found
+        return self[i]
+class Obj:
+    def __init__(self,e):
+        self.e=e
+        t=get(e,0,"")
+        self.ObjectName={"TEXT":"AcDbText","MTEXT":"AcDbMText","ATTRIB":"AcDbAttribute","ATTDEF":"AcDbAttributeDefinition","INSERT":"AcDbBlockReference","LINE":"AcDbLine","LWPOLYLINE":"AcDbPolyline","POLYLINE":"AcDb2dPolyline"}.get(t,t)
+        if t=="INSERT" and (get(e,70,1)>1 or get(e,71,1)>1): self.ObjectName="AcDbMInsertBlock"
+        self.TextString="".join(allv(e,3))+get(e,1,"") if t=="MTEXT" else get(e,1,"")
+        self.InsertionPoint=get(e,10,None); self.Height=get(e,40,2.5); self.Layer=get(e,8,"")
+        self.TextAlignmentPoint=get(e,11,None)
+        self.Alignment=1 if get(e,72,0) or get(e,73 if t=="TEXT" else 74,0) else 0
+        self.Name=get(e,2,""); self.XScaleFactor=get(e,41,1); self.YScaleFactor=get(e,42,1)
+        self.Rotation=get(e,50,0)
+        self.StartPoint=get(e,10,None); self.EndPoint=get(e,11,None)
+        self.Coordinates=tuple(x for p in allv(e,10) for x in p[:2]) if t=="LWPOLYLINE" else ()
+        self.Closed=bool(get(e,70,0)&1); self.attrs=[]
+    @property
+    def HasAttributes(self): return bool(self.attrs)
+    def GetAttributes(self): return self.attrs
+    def GetBoundingBox(self): raise NotImplementedError("NATIVE_BBOX_NOT_IMPLEMENTED")
+class Block(Collection):
+    def __init__(self,b):
+        super().__init__(); self.Name=b["name"]; self.IsXRef=bool(b["flags"]&12)
+        parent=None
+        for e in b["entities"]:
+            t=get(e,0,"")
+            if t=="SEQEND": parent=None; continue
+            if t=="ATTRIB" and parent is not None: parent.attrs.append(Obj(e)); continue
+            if t=="VERTEX" and parent is not None and parent.ObjectName=="AcDb2dPolyline":
+                parent.Coordinates+=tuple(get(e,10,(0,0,0))); continue
+            o=Obj(e); self.append(o)
+            parent=o if t=="POLYLINE" or (t=="INSERT" and get(e,66,0)) else None
+class Layout:
+    def __init__(self,n,b): self.Name=n; self.Block=b
+class Doc:
+    def __init__(self,blocks):
+        root=blocks.pop("__root_entities__",None)
+        if root is None: raise ValueError("ROOT_EXPORT_MISSING")
+        self.Blocks=Collection(Block(b) for b in blocks.values())
+        groups={}
+        space=None
+        for e in root["entities"]:
+            t=get(e,0,"")
+            if t not in ("ATTRIB","SEQEND","VERTEX"):
+                space=get(e,410,None)
+                if not space:
+                    if get(e,67,0)==0: space="Model"
+                    else: raise ValueError("PAPER_LAYOUT_UNRESOLVED")
+            if space is None: raise ValueError("ROOT_OWNER_UNRESOLVED")
+            groups.setdefault(space,[]).append(e)
+        model=[n for n in groups if n.casefold()=="model"]
+        self.ModelSpace=Block(dict(name="*Model_Space",flags=0,entities=groups.pop(model[0]) if model else []))
+        self.Layouts=Collection(Layout(n,Block(dict(name=n,flags=0,entities=es))) for n,es in groups.items())
+def key(v):
+    if isinstance(v,float): return round(v,6)
+    if isinstance(v,dict): return tuple(sorted((k,key(x)) for k,x in v.items()))
+    if isinstance(v,(list,tuple)): return tuple(map(key,v))
+    return v
+def compare(a,b):
+    x=Counter(map(key,a)); y=Counter(map(key,b))
+    return sum((x-y).values()),sum((y-x).values())
+def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+def main():
+    probe=json.loads((OUT/"PROBE_V080.json").read_text(encoding="utf-8"))
+    core=next(p for p in probe["core_paths"] if Path(p).is_file())
+    base=OUT/(OUT/"RAW_BASELINE_V082.txt").read_text(encoding="utf-8").strip()
+    manifest=json.loads((base/"manifest.json").read_text(encoding="utf-8"))
+    if manifest["status"]!="PASS" or sha(ROOT/"cadpart.py")!=manifest["master_sha256"]: raise RuntimeError("BASELINE_INVALID")
+    rows=[]; start=time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="CP083_",dir=str(OUT)) as temp:
+        for item in manifest["drawings"]:
+            i=item["index"]; p=ROOT/"CAD_INPUT"/item["relative_path"]
+            if list(master._cache_fingerprint(p) or ())!=item["fingerprint"]: raise RuntimeError("INPUT_CHANGED")
+            ref=base/item["file"]
+            if sha(ref)!=item["sha256"]: raise RuntimeError("BASELINE_HASH")
+            old=json.loads(ref.read_text(encoding="utf-8"))
+            d=Path(temp)/str(i); d.mkdir()
+            copy=d/"sample.dwg"; shutil.copyfile(p,copy)
+            scr=d/"probe.scr"; scr.write_text(" ".join(LISP.replace("__OUTPUT__",str(d/"raw.txt").replace("\\","/").replace('"','\\"')).splitlines())+"\n_QUIT\n_N\n",encoding="mbcs")
+            t=time.perf_counter()
+            row=dict(index=i,status="FAIL",missing=len(old["texts"]),extra=0,edge_missing=len(old["edges"]),edge_extra=0,bbox_missing=0,order=False)
+            stage="EXEC"
+            try:
+                proc=subprocess.run([core,"/i",str(copy),"/s",str(scr),"/l","en-US"],cwd=str(d),stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=120)
+                (OUT/("CORE0831_%06d.log"%i)).write_bytes(proc.stdout)
+                if not (d/"raw.txt").is_file(): raise RuntimeError("NO_EXPORT")
+                stage="PARSE"
+                blocks=parse(d/"raw.txt")
+                stage="ADAPTER"
+                doc=Doc(blocks)
+                stage="COLLECT"
+                texts,counts,issues=master.collect(doc)
+                stage="COMPARE"
+                edges=master.CADPART_HORIZONTAL_SEGMENTS
+                # Diagnostic only: compare base fields separately from unsupported bbox.
+                def basic(t): return {k:v for k,v in t.items() if not k.startswith("bbox_")}
+                row["missing"],row["extra"]=compare([basic(x) for x in old["texts"]],[basic(x) for x in texts])
+                row["edge_missing"],row["edge_extra"]=compare(old["edges"],edges)
+                row["bbox_missing"]=sum(any(k.startswith("bbox_") and k!="bbox_unavailable" for k in x) for x in old["texts"])
+                row["order"]=key(old["texts"])==key(texts) and key(old["edges"])==key(edges)
+                row["counts_match"]=counts==old["counts"] and issues==old["issues"]
+                row["status"]="MATCH" if row["order"] and row["counts_match"] and proc.returncode==0 else "DIFF"
+                (OUT/("RAW0831_%06d.json"%i)).write_text(json.dumps(dict(texts=texts,counts=counts,issues=issues,edges=edges),ensure_ascii=False,allow_nan=False),encoding="utf-8")
+            except Exception as e:
+                import traceback
+                row["error"]=type(e).__name__+":"+str(e)
+                row["stage"]=stage
+                row["traceback"]=traceback.format_exc()
+            row["seconds"]=time.perf_counter()-t; rows.append(row)
+            print("\rDWG %d/%d | CORE SCAN"%(len(rows),len(manifest["drawings"])),end="",flush=True)
+            if row["status"]=="FAIL": break
+    print()
+    intact=all(list(master._cache_fingerprint(ROOT/"CAD_INPUT"/x["relative_path"]) or ())==x["fingerprint"] for x in manifest["drawings"])
+    (OUT/"REPORT_V0831.json").write_text(json.dumps(rows,ensure_ascii=False,indent=2),encoding="utf-8")
+    first=next((r for r in rows if r["status"]=="FAIL"),None)
+    if first:
+        print(f"{V}|DWG{len(rows)}/{len(manifest['drawings'])}|ERR {first.get('stage','UNKNOWN')}:{first['error'].split(':',1)[0]}|HASH {'PASS' if intact else 'FAIL'}|INSTALL 0",flush=True)
+        return
+    print(f"{V}|DWG{len(rows)}|MATCH {sum(r['status']=='MATCH' for r in rows)}|ERR {sum(r['status']=='FAIL' for r in rows)}|MISS {sum(r['missing'] for r in rows)}|EXTRA {sum(r['extra'] for r in rows)}|EDGE_DIFF {sum(r['edge_missing']+r['edge_extra'] for r in rows)}|BBOX {sum(r['bbox_missing'] for r in rows)}|AVG {(time.perf_counter()-start)/len(rows):.3f}s|HASH {'PASS' if intact else 'FAIL'}|INSTALL 0")
+if __name__=="__main__":
+    try: main()
+    except Exception as e: print(f"{V}|FAIL|{type(e).__name__}|{e}",flush=True); sys.exit(1)
