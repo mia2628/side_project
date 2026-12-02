@@ -1,0 +1,1 @@
+Replace cadpart_bbox_ablation.py only. python cadpart_bbox_ablation.py. Fix Path/string precedence in replay log filename. Same CONTROL/NOBOX/CORE experiment, no CAD launch or installation. Keep existing baseline and raw files. Experimental RUNS not production. Windows runtime untested. Send final line only.
