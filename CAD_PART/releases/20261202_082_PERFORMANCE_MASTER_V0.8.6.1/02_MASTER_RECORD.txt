@@ -1,0 +1,1 @@
+User-reported DWG22 CSV7/7 BBOX157/157 AVG2.017s INSTALL0; EXACT field omitted in report, source gates exact==got before normal output. Accuracy master V0.7.38 unchanged. START23.843 CORE42.305 OPEN4.347 LOOKUP3.718. No company data included.
