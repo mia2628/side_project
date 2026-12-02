@@ -1,0 +1,75 @@
+# -*- coding: utf-8 -*-
+"""Read-only environment inventory. No CAD launch, COM activation or installation."""
+import os
+import sys
+import json
+import importlib.util
+from pathlib import Path
+import winreg
+
+ROOT = Path(__file__).resolve().parent
+VERSION = "V0.8.0"
+VIEWS = (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY)
+errors = []
+paths = set()
+dbx = []
+def read(root, key, name, view):
+    try:
+        with winreg.OpenKey(root, key, 0, winreg.KEY_READ | view) as h:
+            return winreg.QueryValueEx(h, name)[0]
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        errors.append(type(e).__name__)
+        return None
+def children(root, key, view):
+    try:
+        with winreg.OpenKey(root, key, 0, winreg.KEY_READ | view) as h:
+            return [winreg.EnumKey(h, i) for i in range(winreg.QueryInfoKey(h)[0])]
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        errors.append(type(e).__name__)
+        return []
+def add_path(value):
+    if isinstance(value, str) and value.strip():
+        p = Path(os.path.expandvars(value.strip().strip('"')))
+        paths.add(p.parent if p.suffix.lower() == ".exe" else p)
+def main():
+    for view in VIEWS:
+        for prog in ("ObjectDBX.AxDbDocument.23", "ObjectDBX.AxDbDocument"):
+            clsid = read(winreg.HKEY_CLASSES_ROOT, prog + r"\CLSID", "", view)
+            if clsid:
+                server = read(winreg.HKEY_CLASSES_ROOT, "CLSID\\" + clsid + r"\InprocServer32", "", view)
+                if not server:
+                    server = read(winreg.HKEY_CLASSES_ROOT, "CLSID\\" + clsid + r"\LocalServer32", "", view)
+                exists = bool(server and Path(os.path.expandvars(str(server).strip('"'))).is_file())
+                dbx.append(dict(progid=prog, view=view, server_exists=exists))
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            base = r"SOFTWARE\Autodesk\AutoCAD\R23.0"
+            for product in children(hive, base, view):
+                key = base + "\\" + product
+                for name in ("AcadLocation", "InstallLocation"):
+                    add_path(read(hive, key, name, view))
+            add_path(read(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\acad.exe", "", view))
+    for env in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+        if os.environ.get(env):
+            paths.add(Path(os.environ[env]) / "Autodesk" / "AutoCAD 2019")
+    core = sorted(str(p / "accoreconsole.exe") for p in paths if (p / "accoreconsole.exe").is_file())
+    acad = sorted(str(p / "acad.exe") for p in paths if (p / "acad.exe").is_file())
+    com = all(importlib.util.find_spec(n) is not None for n in ("pythoncom", "win32com"))
+    dbx_status = "REGISTERED" if any(x["server_exists"] for x in dbx) else ("PARTIAL" if dbx else "NOT_FOUND")
+    core_status = "FOUND" if core else "NOT_FOUND"
+    out = ROOT / "CAD_RESULT"
+    out.mkdir(exist_ok=True)
+    report = dict(version=VERSION, python=sys.version.split()[0], pywin32_present=com,
+                  dbx=dbx, core_paths=core, acad_paths=acad, registry_errors=len(errors),
+                  runtime_test="NOT_RUN", install=0)
+    (out / "PROBE_V080.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"{VERSION}|DBX {dbx_status}|CORE {core_status}|COM {'FOUND' if com else 'NOT_FOUND'}|REGERR {len(errors)}|INSTALL 0", flush=True)
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        print(f"{VERSION}|FAIL|{type(e).__name__}|INSTALL 0", flush=True)
+        sys.exit(1)
