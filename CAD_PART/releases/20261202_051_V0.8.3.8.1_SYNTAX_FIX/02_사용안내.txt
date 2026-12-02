@@ -1,0 +1,1 @@
+Replace cadpart_bbox_candidates.py only. python cadpart_bbox_candidates.py. Removes malformed unused replay fragment. Same candidate profiles. No CAD launch or installation. Windows runtime untested. Send final line only.
