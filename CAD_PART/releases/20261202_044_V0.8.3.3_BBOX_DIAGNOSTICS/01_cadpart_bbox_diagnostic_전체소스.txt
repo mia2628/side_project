@@ -1,0 +1,90 @@
+# -*- coding: utf-8 -*-
+"""Offline diagnostics only; never modifies baseline or drawings."""
+import json, hashlib, math, statistics, sys
+from pathlib import Path
+from collections import defaultdict, Counter
+ROOT=Path(__file__).resolve().parent
+OUT=ROOT/"CAD_RESULT"
+V="V0.8.3.3"
+BOX=("bbox_min_x","bbox_min_y","bbox_max_x","bbox_max_y")
+def load(p): return json.loads(p.read_text(encoding="utf-8"))
+def sha(p):
+    h=hashlib.sha256()
+    with p.open("rb") as f:
+        for b in iter(lambda:f.read(1048576),b""): h.update(b)
+    return h.hexdigest()
+def key(v):
+    if isinstance(v,float): return round(v,6)
+    if isinstance(v,dict): return tuple(sorted((k,key(x)) for k,x in v.items()))
+    if isinstance(v,(list,tuple)): return tuple(map(key,v))
+    return v
+def basic(x): return key({k:v for k,v in x.items() if not k.startswith("bbox_")})
+def box(x):
+    if not all(k in x for k in BOX): return None
+    b=tuple(float(x[k]) for k in BOX)
+    if not all(math.isfinite(v) for v in b): raise ValueError("NONFINITE")
+    return b
+def metrics(a,b):
+    dx=(b[0]+b[2]-a[0]-a[2])/2
+    dy=(b[1]+b[3]-a[1]-a[3])/2
+    dw=(b[2]-b[0])-(a[2]-a[0])
+    dh=(b[3]-b[1])-(a[3]-a[1])
+    return (dx,dy,dw,dh,max(abs(x-y) for x,y in zip(a,b)))
+def summary(rows):
+    if not rows: return {}
+    return {n:dict(median=statistics.median(r[i] for r in rows),
+                   median_abs=statistics.median(abs(r[i]) for r in rows),
+                   p95_abs=sorted(abs(r[i]) for r in rows)[math.ceil(.95*len(rows))-1])
+            for i,n in enumerate(("dx","dy","dw","dh","max"))}
+def main():
+    base=OUT/(OUT/"RAW_BASELINE_V082.txt").read_text(encoding="utf-8").strip()
+    m=load(base/"manifest.json")
+    report=load(OUT/"REPORT_V0832.json")
+    if m["status"]!="PASS" or len(report)!=len(m["drawings"]) or any(r["status"] not in ("MATCH","DIFF") for r in report): raise ValueError("INCOMPLETE_RUN")
+    if sha(ROOT/"cadpart.py")!=m["master_sha256"]: raise ValueError("MASTER_CHANGED")
+    byindex={r["index"]:r for r in report}
+    pairs=[]; groups=defaultdict(list); missing=ambiguous=expected=exact=0
+    text_order=edge_order=0; basic_diff=0; detail=[]
+    for item in m["drawings"]:
+        i=item["index"]; p=ROOT/"CAD_INPUT"/item["relative_path"]
+        fp=item["fingerprint"]
+        if sha(p)!=fp[0] or p.stat().st_size!=fp[1]: raise ValueError("INPUT_CHANGED")
+        ref=base/item["file"]
+        if sha(ref)!=item["sha256"]: raise ValueError("BASELINE_HASH")
+        old=load(ref); new=load(OUT/("RAW0832_%06d.json"%i))
+        a=defaultdict(list); b=defaultdict(list)
+        for x in old["texts"]: a[basic(x)].append(x)
+        for x in new["texts"]: b[basic(x)].append(x)
+        ca=Counter({k:len(v) for k,v in a.items()}); cb=Counter({k:len(v) for k,v in b.items()})
+        diff=sum((ca-cb).values())+sum((cb-ca).values())
+        basic_diff+=diff
+        text_order+=int([basic(x) for x in old["texts"]]==[basic(x) for x in new["texts"]])
+        edge_order+=int(key(old["edges"])==key(new["edges"]))
+        expected+=sum(box(x) is not None for x in old["texts"])
+        for k,aa in a.items():
+            bb=b.get(k,[])
+            # Do not guess correspondence for duplicate identities.
+            if len(aa)!=1 or len(bb)>1:
+                ambiguous+=sum(box(x) is not None for x in aa)
+                continue
+            x=aa[0]; u=box(x)
+            if u is None: continue
+            v=box(bb[0]) if bb else None
+            if v is None: missing+=1; continue
+            z=metrics(u,v); pairs.append(z)
+            exact+=int(key(u)==key(v))
+            group="ALIGNED" if "align_x" in x else "DEFAULT_OR_UNKNOWN"
+            groups[group].append(z)
+        detail.append(dict(index=i,basic_diff=diff,report_status=byindex[i]["status"]))
+    stats=summary(pairs)
+    result=dict(expected=expected,paired=len(pairs),missing=missing,ambiguous=ambiguous,exact=exact,
+                basic_diff=basic_diff,text_order=text_order,edge_order=edge_order,stats=stats,
+                groups={k:dict(n=len(v),stats=summary(v)) for k,v in groups.items()},drawings=detail,
+                provenance="Existing V0832 outputs; no cryptographic binding to run report")
+    (OUT/"REPORT_V0833.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
+    def fmt(n): return "%.6f"%stats[n]["median"] if stats else "NA"
+    p95="%.6f"%stats["max"]["p95_abs"] if stats else "NA"
+    print(f"{V}|PAIR {len(pairs)}/{expected}|MISS {missing}|AMB {ambiguous}|EXACT {exact}|DX {fmt('dx')}|DY {fmt('dy')}|DW {fmt('dw')}|DH {fmt('dh')}|P95 {p95}|ORDER {text_order}/{edge_order}|BASIC_DIFF {basic_diff}|INSTALL 0")
+if __name__=="__main__":
+    try: main()
+    except Exception as e: print(f"{V}|FAIL|{type(e).__name__}|{e}",flush=True); sys.exit(1)
