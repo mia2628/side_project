@@ -1,0 +1,284 @@
+# -*- coding: utf-8 -*-
+import multiprocessing as mp
+import ctypes, os, csv, time, sys, json, hashlib, traceback
+from pathlib import Path
+from datetime import datetime
+from queue import Empty
+import cadpart as master
+import cadpart_hierarchy as hierarchy
+import cadpart_profiler as verifier
+ROOT=Path(__file__).resolve().parent
+def pid_for(app):
+    pid=ctypes.c_ulong()
+    hwnd=int(app.HWND)
+    ctypes.windll.user32.GetWindowThreadProcessId(hwnd,ctypes.byref(pid))
+    if not pid.value: raise RuntimeError("Cannot identify AutoCAD PID")
+    return pid.value
+
+def call(fn):
+    import pythoncom
+    deadline=time.monotonic()+20
+    while True:
+        try: return fn()
+        except Exception as exc:
+            hr=getattr(exc,"hresult",None)
+            if hr not in (-2147418111,-2147417846) or time.monotonic()>=deadline: raise
+            pythoncom.PumpWaitingMessages()
+            time.sleep(.3)
+
+def dynamic(obj):
+    import win32com.client.dynamic
+    return win32com.client.dynamic.Dispatch(obj._oleobj_)
+
+def same_path(a,b):
+    return os.path.normcase(os.path.normpath(str(a)))==os.path.normcase(os.path.normpath(str(b)))
+
+def find_doc(app,target,pid):
+    if pid_for(app)!=pid: raise RuntimeError("PID_CHANGED")
+    docs=dynamic(call(lambda:app.Documents))
+    found=[]
+    for j in range(int(call(lambda:docs.Count))):
+        d=dynamic(call(lambda:docs.Item(j)))
+        if same_path(call(lambda:d.FullName),target): found.append(d)
+    if len(found)>1: raise RuntimeError("DUPLICATE_DOCUMENT")
+    return found[0] if found else None
+
+def await_doc(app,target,pid):
+    deadline=time.monotonic()+25
+    last=None
+    while time.monotonic()<deadline:
+        try:
+            d=find_doc(app,target,pid)
+            if d is not None: return d
+        except Exception as exc:
+            last=exc
+        time.sleep(.3)
+    raise RuntimeError("DOCUMENT_LOOKUP_FAILED:"+str(last))
+
+def existing_pids():
+    import subprocess
+    out=subprocess.check_output(["tasklist","/FI","IMAGENAME eq acad.exe","/FO","CSV","/NH"],text=True,errors="replace")
+    return {int(r[1]) for r in csv.reader(out.splitlines()) if len(r)>1 and r[0].lower()=="acad.exe" and r[1].isdigit()}
+
+
+def install_scan_optimization():
+    # Patch only the worker's collect function, never the master file.
+    import inspect, textwrap
+    source=textwrap.dedent(inspect.getsource(master.collect))
+    def replace_once(a,b):
+        nonlocal source
+        if source.count(a)!=1: raise RuntimeError("SCAN_PATCH_SOURCE_MISMATCH")
+        source=source.replace(a,b,1)
+    replace_once("'AcDbLine','AcDbPolyline','AcDb2dPolyline'):",
+                 "'AcDbLine','AcDbPolyline','AcDb2dPolyline','AcDbBlockReference','AcDbMInsertBlock'):")
+    replace_once('bname=str(prop(obj,"Name","") or "")','bname=str(read(obj,"Name","") or "")')
+    replace_once('if bool(prop(obj,"HasAttributes",False)):','if bool(read(obj,"HasAttributes",False)):')
+    replace_once('    def read_bounds(obj):','''    def cached_block_matrix(obj):
+        p = read(obj,"InsertionPoint",(0,0,0))
+        sx = float(read(obj,"XScaleFactor",1) or 1)
+        sy = float(read(obj,"YScaleFactor",1) or 1)
+        angle = float(read(obj,"Rotation",0) or 0)
+        c,s=math.cos(angle),math.sin(angle)
+        return (sx*c,-sy*s,sx*s,sy*c,float(p[0]),float(p[1]))
+    def read_bounds(obj):''')
+    replace_once('combine(mat,block_matrix(obj))','combine(mat,cached_block_matrix(obj))')
+    exec(compile(source,"<V0.7.49 worker collect>","exec"),master.__dict__)
+
+def worker(i, jobs, ready, go, result, stop):
+    import pythoncom, win32com.client
+    pythoncom.CoInitialize()
+    app=None
+    try:
+        install_scan_optimization()
+        app=win32com.client.DispatchEx("AutoCAD.Application")
+        pid=pid_for(app)
+        ready.put((i,pid,"OK"))
+        if not go.get(): return
+        while not stop.is_set():
+            job=jobs.get()
+            if job is None or stop.is_set(): break
+            index,path=job
+            job_start=time.perf_counter()
+            doc=None
+            try:
+                if find_doc(app,path,pid) is not None: raise RuntimeError("Already open")
+                docs=dynamic(call(lambda:app.Documents))
+                method=call(lambda:docs.Open)
+                try: method(path,True)
+                except Exception: pass
+                doc=await_doc(app,path,pid)
+                if not bool(call(lambda:doc.ReadOnly)): raise RuntimeError("Not read-only")
+                time.sleep(.4)
+                # Use an already installed/generated pywin32 wrapper if available.
+                # Do not run makepy, install packages, or change the COM server.
+                scan_doc=doc
+                binding='LATE'
+                try:
+                    candidate=win32com.client.Dispatch(doc._oleobj_)
+                    if type(candidate).__module__.startswith('win32com.gen_py.') and same_path(call(lambda:candidate.FullName),path) and bool(call(lambda:candidate.ReadOnly)):
+                        scan_doc=candidate
+                        binding='EARLY'
+                except Exception:
+                    pass
+                scan_start=time.perf_counter()
+                texts,counts,issues=master.resilient_scan(scan_doc,lambda *args:None)
+                scan_doc=None
+                candidate=None
+                scan_seconds=time.perf_counter()-scan_start
+                # Preserve exact PRE_SCAN result and header identity mapping.
+                pre=master._PRE_SCAN_ANALYSIS
+                packed=None
+                if pre is not None and pre[0] is texts:
+                    packed=(pre[1],pre[2],pre[3],[(j,pre[4][id(h)]) for j,h in enumerate(pre[2]) if id(h) in pre[4]])
+                edges=list(master.CADPART_HORIZONTAL_SEGMENTS)
+                call(lambda:doc.Close(False))
+                doc=None
+                time.sleep(.3)
+                if find_doc(app,path,pid) is not None: raise RuntimeError("Close not verified")
+                result.put((index,True,(texts,counts,issues,edges,packed,i,scan_seconds,job_start,time.perf_counter(),binding)))
+            except Exception as exc:
+                stop.set()
+                result.put((index,False,type(exc).__name__+":"+str(exc)))
+                return
+    except Exception as exc:
+        ready.put((i,0,str(exc)))
+    finally:
+        app=None
+        pythoncom.CoUninitialize()
+
+def main():
+    entry=time.perf_counter()
+    marks={}
+    last=entry
+    def mark(name):
+        nonlocal last
+        now=time.perf_counter()
+        marks[name]=now-last
+        last=now
+    # The original source is never edited. Only its outer main is adapted
+    # in memory to consume already collected snapshots in original order.
+    source=(ROOT/"cadpart.py").read_text(encoding="utf-8-sig")
+    baseline=ROOT/"CAD_RESULT"/"PROFILE_BASELINE_V0739.txt"
+    if not baseline.is_file(): raise RuntimeError("Run verified profiler first")
+    runs=ROOT/"CAD_RESULT"/"RUNS"
+    base=runs/baseline.read_text(encoding="utf-8").strip()
+    if not all((base/f).is_file() for f in verifier.FILES): raise RuntimeError("Baseline incomplete")
+    paths=sorted((ROOT/"CAD_INPUT").rglob("*.dwg"),key=lambda p:str(p).casefold())
+    if not paths: raise RuntimeError("No DWG")
+    fingerprints={str(p.resolve()):master._cache_fingerprint(p) for p in paths}
+    if any(v is None for v in fingerprints.values()): raise RuntimeError("Input hash failed")
+    old=existing_pids()
+    ctx=mp.get_context("spawn")
+    ready=ctx.Queue(); result=ctx.Queue(); gates=[ctx.Queue(),ctx.Queue()]
+    procs=[]; pids=[]; snapshots={}; timings=[]
+    jobs=ctx.Queue(); stop=ctx.Event()
+    start=time.perf_counter()
+    mark('SETUP')
+    try:
+        for i in range(2):
+            proc=ctx.Process(target=worker,args=(i+1,jobs,ready,gates[i],result,stop))
+            proc.start();procs.append(proc)
+            idx,pid,msg=ready.get(timeout=180)
+            if idx!=i+1 or msg!="OK" or pid in old or pid in pids: raise RuntimeError("PID isolation failed")
+            pids.append(pid)
+            pass  # PID retained in summary
+            mark("START_W%d"%idx)
+        # One producer, FIFO: each drawing is enqueued exactly once.
+        for j,p in enumerate(paths): jobs.put((j+1,str(p.resolve())))
+        for _ in procs: jobs.put(None)
+        mark('QUEUE_SETUP')
+        dispatch_start=time.perf_counter()
+        for g in gates:g.put(True)
+        while len(snapshots)<len(paths):
+            index,ok,data=result.get(timeout=300)
+            if not ok: raise RuntimeError("DWG %d: %s"%(index,data))
+            if index in snapshots or not 1<=index<=len(paths): raise RuntimeError("Invalid result index")
+            received=time.perf_counter()
+            snapshots[index]=data[:5]
+            timings.append(dict(index=index,worker=data[5],scan_seconds=data[6],job_seconds=data[8]-data[7],start_offset=data[7]-dispatch_start,end_offset=data[8]-dispatch_start,receive_offset=received-dispatch_start,delivery_seconds=received-data[8],binding=data[9]))
+            print("\rDWG %d/%d | PARALLEL SCAN"%(len(snapshots),len(paths)),end="",flush=True)
+        print()
+        mark('DISPATCH_RECEIVE')
+    finally:
+        stop.set()
+        for g in gates:g.put(False)
+        for _ in procs: jobs.put(None)
+        for proc in procs:proc.join(15)
+        jobs.cancel_join_thread()
+        jobs.close()
+    mark('JOIN')
+    if any(p.is_alive() or p.exitcode!=0 for p in procs): raise RuntimeError("Worker incomplete")
+    if any(master._cache_fingerprint(Path(p))!=v for p,v in fingerprints.items()): raise RuntimeError("Input changed")
+    mark('REHASH')
+    scan_seconds=time.perf_counter()-start
+    # Adapt only orchestration: skip COM startup, visibility and open/scan.
+    # All original extraction and graph functions are compiled unchanged.
+    a=source.index("    if not is_demo:\n        try:\n            import pythoncom, win32com.client",source.index("def main():"))
+    b=source.index("    details=[];",a)
+    source=source[:a]+"    acad=None\n"+source[b:]
+    a=source.index("    if not is_demo:\n        # Hide only",source.index("def main():"))
+    b=source.index("    def stage_report",a)
+    source=source[:a]+source[b:]
+    a=source.index('            else:\n                stage = "OPEN_METHOD"',source.index("    for index, path in enumerate(files"))
+    b=source.index("            scan_success_drawings += 1",a)
+    source=source[:a]+'''            else:
+                stage_report(index,"PARALLEL_REPLAY")
+                texts,counts,issues,edges,packed=_SNAPSHOTS[index]
+                globals()["CADPART_HORIZONTAL_SEGMENTS"]=edges
+                globals()["_PRE_SCAN_ANALYSIS"]=None
+                if packed is not None:
+                    anchors,headers,evidence,checks=packed
+                    globals()["_PRE_SCAN_ANALYSIS"]=(texts,anchors,headers,evidence,{id(headers[j]):v for j,v in checks})
+'''+source[b:]
+    # Original source integrity check reads actual untouched master file.
+    env={"__name__":"cadpart_parallel_replay","__file__":str(ROOT/"cadpart.py"),"_SNAPSHOTS":snapshots}
+    before={p.name for p in runs.iterdir()}
+    exec(compile(source,str(ROOT/"cadpart.py"),"exec"),env)
+    mark("REPLAY_PREP")
+    oldargs=sys.argv[:]
+    try:
+        sys.argv=[str(ROOT/"cadpart.py"),"--no-cache"]
+        import contextlib
+        with (ROOT/"CAD_RESULT"/"V0749_REPLAY_LOG.txt").open("w",encoding="utf-8") as log, contextlib.redirect_stdout(log):
+            if env["main"]()!=0: raise RuntimeError("Replay failed")
+        mark("MASTER_REPLAY")
+        newdirs=[p for p in runs.iterdir() if p.name not in before and p.is_dir()]
+        if len(newdirs)!=1: raise RuntimeError("Unexpected run count")
+        new=newdirs[0]
+        if max((p for p in runs.iterdir() if p.is_dir() and all((p/f).is_file() for f in hierarchy.REQUIRED)),key=lambda p:p.name)!=new: raise RuntimeError("Run selection mismatch")
+        mark("RUN_SELECT")
+        sys.argv=[str(ROOT/"cadpart_hierarchy.py")]
+        with (new/"HIERARCHY_LOG.txt").open("w",encoding="utf-8") as log, contextlib.redirect_stdout(log):
+            if hierarchy.main()!=0: raise RuntimeError("Hierarchy failed")
+        mark("HIERARCHY")
+    finally:sys.argv=oldargs
+    rows=verifier.compare(base,new)
+    ok=all(r["status"]=="PASS" for r in rows)
+    mark("COMPARE")
+    elapsed=time.perf_counter()-start
+    with (new/"PARALLEL_COMPARE.csv").open("w",encoding="utf-8-sig",newline="") as f:
+        w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
+    with (new/"PARALLEL_TIMING.csv").open("w",encoding="utf-8-sig",newline="") as f:
+        w=csv.DictWriter(f,fieldnames=["index","worker","scan_seconds","job_seconds","start_offset","end_offset","receive_offset","delivery_seconds","binding"]);w.writeheader();w.writerows(sorted(timings,key=lambda x:x["index"]))
+    loads=[sum(t["job_seconds"] for t in timings if t["worker"]==i) for i in (1,2)]
+    counts=[sum(t["worker"]==i for t in timings) for i in (1,2)]
+    tails=[max((t["end_offset"] for t in timings if t["worker"]==i),default=0) for i in (1,2)]
+    (new/"PARALLEL_SUMMARY.json").write_text(json.dumps(dict(status="PASS" if ok else "FAIL",drawings=len(paths),pids=pids,scan_seconds=scan_seconds,total_seconds=elapsed,comparison=rows),indent=2),encoding="utf-8")
+    mark("REPORT_WRITE")
+    # Same historical timing boundary: SETUP and REPORT_WRITE excluded.
+    measured=sum(v for k,v in marks.items() if k not in ("SETUP","REPORT_WRITE"))
+    tail=max(t["end_offset"] for t in timings)
+    dispatch=marks["DISPATCH_RECEIVE"]
+    with (new/"WALL_CLOCK_PROFILE.csv").open("w",encoding="utf-8-sig",newline="") as f:
+        w=csv.writer(f);w.writerow(["stage","seconds","included_in_legacy_total"])
+        for k,v in marks.items():w.writerow([k,round(v,6),int(k not in ("SETUP","REPORT_WRITE"))])
+        w.writerow(["LEGACY_TOTAL",round(elapsed,6),"TOTAL"])
+    early=sum(t["binding"]=="EARLY" for t in timings)
+    print("V0.7.49|DWG%d|%s|%.2fs/DWG|SCAN %.3fs|EARLY %d/%d"%(len(paths),"PASS" if ok else "FAIL",elapsed/len(paths),sum(t["scan_seconds"] for t in timings)/len(timings),early,len(paths)),flush=True)
+    return 0 if ok else 1
+if __name__=="__main__":
+    mp.freeze_support()
+    try:sys.exit(main())
+    except Exception as exc:
+        print("V0.7.49|FAIL|"+type(exc).__name__+"|"+str(exc),flush=True)
+        sys.exit(1)
