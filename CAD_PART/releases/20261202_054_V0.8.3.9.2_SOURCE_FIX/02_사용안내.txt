@@ -1,0 +1,1 @@
+Replace cadpart_bbox_exact.py. Save and close AutoCAD. python cadpart_bbox_exact.py. Remove accidentally included previous experiment and early entrypoint, add Counter import, isolate log names. Single main and entrypoint. Static source boundary inspection only; Python compile and Windows runtime not verified. No installation. Send final line only.
