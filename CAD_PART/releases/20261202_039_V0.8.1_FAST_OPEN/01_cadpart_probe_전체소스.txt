@@ -1,0 +1,77 @@
+# -*- coding: utf-8 -*-
+import sys, os, json, time, hashlib, shutil, subprocess, tempfile
+from pathlib import Path
+ROOT=Path(__file__).resolve().parent
+V="V0.8.1"
+def digest(p):
+    h=hashlib.sha256()
+    with p.open("rb") as f:
+        for b in iter(lambda:f.read(1048576),b""): h.update(b)
+    return h.hexdigest()
+def dbx_child(path):
+    import pythoncom, win32com.client
+    pythoncom.CoInitialize()
+    try:
+        t=time.perf_counter()
+        obj=win32com.client.Dispatch("ObjectDBX.AxDbDocument.23")
+        activated=time.perf_counter()-t
+        t=time.perf_counter()
+        obj.Open(path)
+        count=int(obj.ModelSpace.Count)
+        print("DBX_OK|%.3f|%.3f|%d"%(activated,time.perf_counter()-t,count),flush=True)
+        obj=None
+    finally:
+        pythoncom.CoUninitialize()
+def run(args,cwd,timeout):
+    t=time.perf_counter()
+    try:
+        p=subprocess.run(args,cwd=str(cwd),stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=timeout)
+        raw=p.stdout
+        enc="utf-16" if raw.startswith((b"\xff\xfe",b"\xfe\xff")) else ("utf-16-le" if raw.count(b"\x00")>len(raw)//5 else "utf-8")
+        return time.perf_counter()-t,p.returncode,raw.decode(enc,errors="replace")
+    except subprocess.TimeoutExpired:
+        return time.perf_counter()-t,-999,"TIMEOUT"
+    except OSError as e:
+        return time.perf_counter()-t,-998,type(e).__name__
+def main():
+    out=ROOT/"CAD_RESULT"
+    probe=json.loads((out/"PROBE_V080.json").read_text(encoding="utf-8"))
+    core=next((p for p in probe.get("core_paths",[]) if Path(p).is_file()),None)
+    files=sorted((ROOT/"CAD_INPUT").rglob("*.dwg"),key=lambda p:(p.stat().st_size,str(p).casefold()))
+    if not files: raise RuntimeError("NO_DWG")
+    sample=[files[i] for i in sorted({0,len(files)//2,len(files)-1})]
+    hashes=[digest(p) for p in sample]
+    rows=[]
+    dbx="NOT_TESTED"
+    # Inline read-only AutoLISP expression; no LOAD or security changes.
+    script='(progn (setq cp_s (ssget "_X")) (setq cp_t (ssget "_X" (list (cons 0 "TEXT,MTEXT,ATTRIB,ATTDEF")))) (princ (strcat "\\nCP081_OK|" (itoa (if cp_s (sslength cp_s) 0)) "|" (itoa (if cp_t (sslength cp_t) 0)) "|END")) (princ))\n_QUIT\n'
+    import re
+    with tempfile.TemporaryDirectory(prefix="CP081_",dir=str(out)) as tmp:
+        work=Path(tmp)
+        for i,p in enumerate(sample):
+            d=work/str(i); d.mkdir()
+            copy=d/"sample.dwg"; shutil.copyfile(p,copy)
+            scr=d/"probe.scr"; scr.write_text(script,encoding="ascii")
+            if core:
+                elapsed,rc,log=run([core,"/i",str(copy),"/s",str(scr),"/l","en-US"],d,90)
+                (out/("CORE081_%d.log"%i)).write_text(log,encoding="utf-8")
+                m=re.search(r"CP081_OK\|(\d+)\|(\d+)\|END",log)
+                status="PASS" if m and rc==0 else ("TIMEOUT" if rc==-999 else "FAIL")
+                rows.append(dict(status=status,seconds=elapsed,rc=rc,entities=int(m[1]) if m else None,texts=int(m[2]) if m else None))
+            if i==0 and probe.get("dbx"):
+                dbcopy=d/"dbx.dwg"; shutil.copyfile(p,dbcopy)
+                elapsed,rc,log=run([sys.executable,str(Path(__file__).resolve()),"--dbx-child",str(dbcopy)],d,60)
+                (out/"DBX081.log").write_text(log,encoding="utf-8")
+                dbx="PASS" if rc==0 and "DBX_OK|" in log else ("TIMEOUT" if rc==-999 else "FAIL")
+    intact=all(digest(p)==h for p,h in zip(sample,hashes))
+    ok=[r for r in rows if r["status"]=="PASS"]
+    avg=sum(r["seconds"] for r in ok)/len(ok) if ok else 0
+    (out/"PROBE_V081.json").write_text(json.dumps(dict(core=rows,dbx=dbx,original_intact=intact),indent=2),encoding="utf-8")
+    print(f"{V}|CORE {len(ok)}/{len(sample)}|AVG {avg:.3f}s|DBX {dbx}|HASH {'PASS' if intact else 'FAIL'}|INSTALL 0",flush=True)
+if __name__=="__main__":
+    try:
+        if len(sys.argv)==3 and sys.argv[1]=="--dbx-child": dbx_child(sys.argv[2])
+        else: main()
+    except Exception as e:
+        print(f"{V}|FAIL|{type(e).__name__}",flush=True)
+        sys.exit(1)
