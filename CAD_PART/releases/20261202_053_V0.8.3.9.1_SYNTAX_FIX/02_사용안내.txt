@@ -1,0 +1,1 @@
+Replace cadpart_bbox_exact.py. Save and close AutoCAD. python cadpart_bbox_exact.py. Fix missing newline between candidates and replay functions. Algorithm unchanged. No installation. Windows runtime untested. Send final line only.
