@@ -1,0 +1,2 @@
+PERFORMANCE MASTER V0.8.6.5
+User-reported BEST I6>6 1.668s/DWG CPU12. Standard performance configuration: fixed CORE6 + HOST23 DBX1. Large-volume production policy: fixed CORE4 + HOST23 DBX1, prioritize sustained system stability. Accuracy MASTER V0.7.38 unchanged. Preserved source is benchmark-only, baseline-bound, repeats trials; not a production runner for new drawings. Large-volume CORE4 production runner not yet created or validated. No new optimization or execution requested. Retain prior V0.8.6.1 master as rollback.
