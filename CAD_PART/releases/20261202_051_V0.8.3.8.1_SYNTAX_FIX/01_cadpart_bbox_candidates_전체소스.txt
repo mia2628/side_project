@@ -1,0 +1,85 @@
+# -*- coding: utf-8 -*-
+"""Offline candidate recall diagnostics."""
+import sys, json, hashlib
+from pathlib import Path
+from collections import Counter
+import cadpart as master
+import cadpart_hierarchy as hierarchy
+ROOT=Path(__file__).resolve().parent
+OUT=ROOT/"CAD_RESULT"
+V="V0.8.3.8.1"
+def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+def load(p): return json.loads(p.read_text(encoding="utf-8"))
+def key(v):
+    if isinstance(v,float): return round(v,6)
+    if isinstance(v,dict): return tuple(sorted((k,key(x)) for k,x in v.items()))
+    if isinstance(v,(list,tuple)): return tuple(map(key,v))
+    return v
+def basic(x): return {k:v for k,v in x.items() if not k.startswith("bbox_")}
+def points(texts):
+    anchors=master.find_target(texts)
+    headers,_=master.find_headers(texts,anchors)
+    return [(round(float(h["도면번호_x"]),3),round(float(h["도면번호_y"])+master.OWN_NUMBER_Y_FROM_DRAWING_HEADER,3)) for h in headers if h.get("도면번호_x","")!="" and h.get("도면번호_y","")!=""]
+BOX=("bbox_min_x","bbox_min_y","bbox_max_x","bbox_max_y")
+def gap(x,t):
+    return max(float(x[BOX[0]])-t[0],t[0]-float(x[BOX[2]]),0),max(float(x[BOX[1]])-t[1],t[1]-float(x[BOX[3]]),0)
+def eligible(x):
+    v=str(x.get("v",""))
+    return x.get("entity_type")=="AcDbText" and len(v)<=40 and any(c.isdigit() for c in v)
+def candidates(texts,approx,targets,factor):
+    out=set()
+    for x in texts:
+        if not eligible(x): continue
+        k=key(basic(x))
+        h=max(.1,abs(float(x.get("h",x.get("height",1)))))
+        radius=factor*h*max(1,len(str(x.get("v",""))))
+        loc=[(float(x["x"]),float(x["y"]))]
+        if "align_x" in x and "align_y" in x: loc.append((float(x["align_x"]),float(x["align_y"])))
+        z=approx.get(k)
+        # Missing approximate box is not silently excluded.
+        if z is None or not all(n in z for n in BOX):
+            out.add(k); continue
+        if any(any(max(abs(px-tx),abs(py-ty))<=radius for px,py in loc) or max(gap(z,(tx,ty)))<=factor*h for tx,ty in targets): out.add(k)
+    return out
+def main():
+    baseline=OUT/(OUT/"RAW_BASELINE_V082.txt").read_text(encoding="utf-8").strip()
+    m=load(baseline/"manifest.json")
+    if m["status"]!="PASS" or sha(ROOT/"cadpart.py")!=m["master_sha256"] or sha(ROOT/"cadpart_hierarchy.py")!=m["hierarchy_sha256"]: raise ValueError("MASTER_CHANGED")
+    paths=sorted((ROOT/"CAD_INPUT").rglob("*.dwg"),key=lambda p:str(p).casefold())
+    if len(paths)!=len(m["drawings"]): raise ValueError("INPUT_COUNT")
+    factors=(1,2,4,8)
+    totals={f:dict(candidates=0,hit=0,miss=0) for f in factors}
+    truth_total=0; target_total=0; details=[]
+    for i,(p,item) in enumerate(zip(paths,m["drawings"]),1):
+        if item["index"]!=i or p!=ROOT/"CAD_INPUT"/item["relative_path"] or list(master._cache_fingerprint(p) or ())!=item["fingerprint"]: raise ValueError("INPUT_CHANGED")
+        b=load(OUT/("RAW0831_%06d.json"%i))
+        c=load(OUT/("RAW0832_%06d.json"%i))
+        texts=[basic(x) for x in b["texts"]]
+        counts=Counter(key(x) for x in texts)
+        if Counter(key(basic(x)) for x in c["texts"])!=counts: raise ValueError("APPROX_BASIC_DIFF")
+        approx={key(basic(x)):x for x in c["texts"] if counts[key(basic(x))]==1}
+        targets=points(texts); target_total+=len(targets)
+        if not targets: raise ValueError("NO_CORE_TARGET")
+        chosen={f:candidates(texts,approx,targets,f) for f in factors}
+        # Only now read reference data for scoring.
+        ref=baseline/item["file"]
+        if sha(ref)!=item["sha256"]: raise ValueError("BASELINE_HASH")
+        a=load(ref)
+        if Counter(key(basic(x)) for x in a["texts"])!=counts: raise ValueError("CORE_BASIC_DIFF")
+        ref_targets=points(a["texts"])
+        truth=[key(basic(x)) for x in a["texts"] if all(n in x for n in BOX) and any(max(gap(x,t))<=master.OWN_BBOX_TOL for t in ref_targets)]
+        truth_total+=len(truth)
+        row={"index":i,"truth":len(truth),"targets":len(targets),"profiles":{}}
+        for f in factors:
+            hit=sum(k in chosen[f] for k in truth)
+            n=sum(counts[k] for k in chosen[f])
+            z=dict(candidates=n,hit=hit,miss=len(truth)-hit)
+            row["profiles"][f]=z
+            for k,v in z.items(): totals[f][k]+=v
+        details.append(row)
+    (OUT/"REPORT_V08381.json").write_text(json.dumps(dict(profiles=totals,truth=truth_total,targets=target_total,drawings=details),indent=2),encoding="utf-8")
+    fields="|".join("F%d %d/%d/%d"%(f,totals[f]["hit"],truth_total,totals[f]["candidates"]) for f in factors)
+    print(f"{V}|DWG{len(paths)}|TARGET {target_total}|{fields}|INSTALL 0",flush=True)
+if __name__=="__main__":
+    try: main()
+    except Exception as e: print(f"{V}|FAIL|{type(e).__name__}|{e}",flush=True); sys.exit(1)
