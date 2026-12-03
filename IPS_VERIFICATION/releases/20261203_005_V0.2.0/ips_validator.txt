@@ -1,0 +1,308 @@
+"""IPS VERIFICATION ENGINE V0.2.0 -- read-only structure discovery."""
+import csv, json, re, time, zipfile, posixpath, sys, shutil, subprocess, tempfile, hashlib
+from pathlib import Path
+from collections import Counter
+import xml.etree.ElementTree as ET
+VERSION='V0.2.0'
+N='{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+R='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
+ALIASES={'part_number':['품번','품목번호','부품번호','partnumber','partno','pn'], 'part_name':['품명','품목명','부품명','partname','nomenclature'], 'drawing_number':['도면번호','drawingnumber','drawingno'], 'quantity':['수량','quantity','qty','qpa','소요량','누적수량'], 'parent':['상위품번','상위품목','상위품목번호','parent','parentpartnumber'], 'level':['level','레벨','계층','계층수준']}
+TARGETS={'GBL':['gbl'], 'LCN Family Tree':['lcnfamilytree'], 'FMECA':['fmeca'], 'RAM Matrix':['rammatrix']}
+def norm(s): return re.sub(r'[^0-9a-z가-힣]','',str(s).lower())
+def colnum(s):
+    n=0
+    for c in s: n=n*26+ord(c)-64
+    return n
+def addr(s):
+    m=re.fullmatch(r'([A-Z]+)([0-9]+)',s.replace('$',''))
+    if not m: raise ValueError('invalid cell reference')
+    return int(m[2]),colnum(m[1])
+def fields(s):
+    k=norm(s)
+    return [f for f,a in ALIASES.items() if k in a]
+def discover(z, path, shared):
+    rows={}; merges=[]; formulas=0
+    with z.open(path) as stream:
+        for _,e in ET.iterparse(stream,events=('end',)):
+            if e.tag==N+'row':
+                r=int(e.get('r','0')); cells={}
+                for c in e.findall(N+'c'):
+                    if not c.get('r'): continue
+                    rr,cc=addr(c.get('r')); v=c.findtext(N+'v',''); t=c.get('t'); formula=c.find(N+'f') is not None
+                    if t=='s': v=shared[int(v)] if v else ''
+                    elif t=='inlineStr': v=''.join(x.text or '' for x in c.iter(N+'t'))
+                    if formula: formulas+=1
+                    if v.strip() or formula: cells[cc]=(v,formula)
+                if cells: rows[r]=cells
+                e.clear()
+            elif e.tag==N+'mergeCell': merges.append(e.get('ref','')); e.clear()
+    return analyze(rows, merges, formulas)
+def analyze(rows, merges, formulas):
+    # Candidate windows, never infer a confirmed schema from heuristic evidence.
+    hits={r:{c:fields(v) for c,(v,f) in cells.items() if not f and fields(v)} for r,cells in rows.items() if r<=200}
+    candidates=[]
+    for start in sorted(hits):
+        if not hits[start]: continue
+        for depth in (1,2,3):
+            end=start+depth-1; mapping={}
+            for r in range(start,end+1):
+                for c,fs in hits.get(r,{}).items():
+                    for f in fs: mapping.setdefault(f,set()).add(c)
+            # Combine vertically stacked labels, including merged header anchors.
+            for c in {c for r in range(start,end+1) for c in rows.get(r,{})}:
+                labels=[]
+                for r in range(start,end+1):
+                    item=rows.get(r,{}).get(c)
+                    if item is None:
+                        for ref in merges:
+                            a,b=(ref.split(':')+[ref])[:2]; r1,c1=addr(a); r2,c2=addr(b)
+                            if r1<=r<=r2 and c1<=c<=c2 and r1>=start:
+                                item=rows.get(r1,{}).get(c1); break
+                    if item and not item[1] and (not labels or labels[-1]!=item[0]): labels.append(item[0])
+                for f in fields(''.join(labels)): mapping.setdefault(f,set()).add(c)
+            if mapping:
+                score=len(mapping)*4+int('part_number' in mapping)*3+int('part_name' in mapping)*2-depth
+                candidates.append((score,start,end,{k:sorted(v) for k,v in mapping.items()}))
+    candidates.sort(key=lambda x:(-x[0],x[1],x[2])); best=candidates[0] if candidates else None
+    data=[]
+    if best:
+        cols=set(sum(best[3].values(),[]))
+        data=[r for r,cells in rows.items() if r>best[2] and cols.intersection(cells)]
+    return {'status':'CANDIDATE' if best and len(best[3])>=2 else 'UNCERTAIN','nonempty_rows':len(rows),'last_nonempty_row':max(rows,default=None),'max_used_column':max((max(c) for c in rows.values()),default=0),'formula_cells':formulas,'merged_ranges':merges,'header_candidates':[{'score':s,'start':a,'end':b,'columns':m} for s,a,b,m in candidates[:5]],'data_start_candidate':min(data,default=None),'data_end_candidate':max(data,default=None),'candidate_data_rows':len(data),'limitations':['header_scan_first_200_rows','header_depth_max_3','data_bounds_may_include_footer','all_mappings_require_confirmation']}
+def workbook_xml(path, role, progress):
+    with zipfile.ZipFile(path) as z:
+        root=ET.fromstring(z.read('xl/workbook.xml')); rel=ET.fromstring(z.read('xl/_rels/workbook.xml.rels')); links={e.get('Id'):e for e in rel}; shared=[]
+        if 'xl/sharedStrings.xml' in z.namelist():
+            with z.open('xl/sharedStrings.xml') as stream:
+                for _,e in ET.iterparse(stream,events=('end',)):
+                    if e.tag==N+'si': shared.append(''.join(t.text or '' for t in e.iter(N+'t'))); e.clear()
+        out=[]
+        for i,s in enumerate(root.findall('.//'+N+'sheet'),1):
+            name=s.get('name',''); key=norm(name); matches=[k for k,a in TARGETS.items() if key in a]; entry={'sheet_id':i,'target_candidates':matches,'visibility':s.get('state','visible')}
+            if role=='IPR' and not matches:
+                entry['status']='SKIP'
+                out.append((name,entry)); progress(role,i)
+                continue
+            try:
+                link=links[s.get(R+'id')]; target=link.get('Target',''); p=target.lstrip('/') if target.startswith('/') else posixpath.normpath(posixpath.join('xl',target))
+                if not link.get('Type','').endswith('/worksheet'): entry['status']='UNSUPPORTED_SHEET_TYPE'
+                else: entry.update(discover(z,p,shared))
+            except Exception as e: entry.update(status='READ_ERROR',error_type=type(e).__name__)
+            out.append((name,entry)); progress(role,i)
+        return out
+def workbook_com(path, role, progress, capture=None):
+    import pythoncom
+    import win32com.client
+    pythoncom.CoInitialize()
+    app=None; book=None
+    try:
+        app=win32com.client.DispatchEx('Excel.Application')
+        app.Visible=False
+        app.DisplayAlerts=False
+        app.EnableEvents=False
+        app.AutomationSecurity=3
+        book=app.Workbooks.Open(str(path.resolve()),UpdateLinks=0,ReadOnly=True,IgnoreReadOnlyRecommended=True,AddToMru=False)
+        if not book.ReadOnly: raise RuntimeError('NOT_READ_ONLY')
+        out=[]
+        for i in range(1,book.Sheets.Count+1):
+            sheet=book.Sheets(i)
+            name=str(sheet.Name)
+            matches=[k for k,a in TARGETS.items() if norm(name) in a]
+            entry={'sheet_id':i,'target_candidates':matches,'visibility':{ -1:'visible',0:'hidden',2:'veryHidden'}.get(sheet.Visible,'unknown'),'reader':'EXCEL_COM'}
+            if role=='IPR' and not matches:
+                entry['status']='SKIP'
+            else:
+                try:
+                    used=sheet.UsedRange
+                    r0=int(used.Row); c0=int(used.Column)
+                    nr=int(used.Rows.Count); nc=int(used.Columns.Count)
+                    if nr*nc>10000000: raise RuntimeError('USED_RANGE_TOO_LARGE')
+                    rows={}; merges=set(); formulas=0
+                    chunk=max(1,min(1000,100000//max(1,nc)))
+                    for offset in range(0,nr,chunk):
+                        count=min(chunk,nr-offset)
+                        region=sheet.Range(sheet.Cells(r0+offset,c0),sheet.Cells(r0+offset+count-1,c0+nc-1))
+                        values=region.Value2; fs=region.Formula
+                        if count==1 and nc==1: values=((values,),); fs=((fs,),)
+                        for j,line in enumerate(values):
+                            cells={}
+                            for k,v in enumerate(line):
+                                f=fs[j][k]; formula=isinstance(f,str) and f.startswith('=')
+                                if formula: formulas+=1
+                                if v is not None and str(v).strip() or formula:
+                                    cells[c0+k]=('' if v is None else str(v),formula)
+                            if cells: rows[r0+offset+j]=cells
+                    # Inspect merged areas in header region only, avoiding per-cell COM over data.
+                    for r in range(r0,min(r0+nr,201)):
+                        c=c0
+                        while c<c0+nc:
+                            cell=sheet.Cells(r,c)
+                            if cell.MergeCells:
+                                area=cell.MergeArea
+                                merges.add(str(area.Address).replace('$',''))
+                                c=max(c+1,int(area.Column)+int(area.Columns.Count))
+                            else: c+=1
+                    if capture is not None: capture.setdefault(matches[0],[]).append(rows)
+                    entry.update(analyze(rows,sorted(merges),formulas))
+                    entry['limitations'].append('COM_merge_scan_first_200_rows_only')
+                except Exception as e:
+                    entry.update(status='READ_ERROR',error_type=type(e).__name__,error_stage='COM_SHEET')
+            out.append((name,entry)); progress(role,i)
+        return out
+    finally:
+        try:
+            if book is not None: book.Close(SaveChanges=False)
+        finally:
+            try:
+                if app is not None: app.Quit()
+            finally: pythoncom.CoUninitialize()
+
+def workbook(path, role, progress):
+    if role=='IPR':
+        return workbook_com(path,role,progress)
+    try: return workbook_xml(path,role,progress)
+    except zipfile.BadZipFile: return workbook_com(path,role,progress)
+
+def run(base, bom_path):
+    start=time.monotonic(); inp=base/'IPS_INPUT'; out=base/'IPS_RESULT'/'DETAIL_DATA'; out.mkdir(parents=True,exist_ok=True)
+    def progress(role,i): print('\r%s | %s sheet %d | %.1fs'%(VERSION,role,i,time.monotonic()-start),end='',flush=True)
+    report={'version':VERSION,'mode':'STRUCTURE_ONLY','excluded_parts':0,'workbooks':{},'target_status':{}}; local=[]; errors=0
+    for role,filename in [('BOM','BOM_HIERARCHY.xlsx'),('IPR','IPR_PACKAGE.xlsx')]:
+        try:
+            sheets=workbook(bom_path if role=='BOM' else inp/filename,role,progress); report['workbooks'][role]=[e for _,e in sheets]; local.extend((role,e['sheet_id'],name) for name,e in sheets)
+        except Exception as e: report['workbooks'][role]={'status':'READ_ERROR','error_type':type(e).__name__}; errors+=1
+    ipr=report['workbooks'].get('IPR',[]); ipr=ipr if isinstance(ipr,list) else []
+    for t in TARGETS:
+        ids=[e['sheet_id'] for e in ipr if t in e['target_candidates']]; report['target_status'][t]={'sheet_ids':ids,'status':'UNIQUE_CANDIDATE' if len(ids)==1 else 'MISSING_OR_AMBIGUOUS'}
+    entries=[e for v in report['workbooks'].values() if isinstance(v,list) for e in v]; errors+=sum(e['status']=='READ_ERROR' for e in entries); uncertain=sum(e['status'] not in ('CANDIDATE','SKIP') for e in entries)+sum(v['status']!='UNIQUE_CANDIDATE' for v in report['target_status'].values())
+    skipped=sum(e['status']=='SKIP' for e in entries); analyzed=len(entries)-skipped
+    report['summary']={'sheets':len(entries),'analyzed':analyzed,'skipped':skipped,'read_errors':errors,'uncertain':uncertain,'status':'READ_ERROR' if errors else 'REVIEW_REQUIRED'}
+    (out/'STRUCTURE_DIAGNOSTIC.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+    with (out/'LOCAL_ONLY_SHEET_NAMES.csv').open('w',encoding='utf-8-sig',newline='') as f:
+        w=csv.writer(f); w.writerow(['role','sheet_id','sheet_name']); w.writerows(local)
+    print('\r'+f'{VERSION} | SHEETS {len(entries)} | ANALYZED {analyzed} | SKIP {skipped} | READ_ERRORS {errors} | UNCERTAIN {uncertain} | {report["summary"]["status"]} | {time.monotonic()-start:.2f}s'+' '*12)
+    return report
+LAYOUT={'GBL':(4,6,5),'LCN Family Tree':(28,13,6),'FMECA':(4,None,5),'RAM Matrix':(3,None,20)}
+def identity(v): return str(v or '').strip()
+def namekey(v): return ' '.join(identity(v).split()).casefold()
+def coverage(base, detail):
+    with (detail/'BOM_HIERARCHY.csv').open(encoding='utf-8-sig',newline='') as f:
+        reader=csv.DictReader(f)
+        if not {'part_number','part_name','kind','warning'}.issubset(reader.fieldnames or []): raise RuntimeError('BOM_SCHEMA')
+        master=list(reader)
+    parts={}; unresolved=0
+    for row in master:
+        p=identity(row['part_number']); n=identity(row['part_name'])
+        if not p:
+            unresolved+=1
+            continue
+        item=parts.setdefault(p,{'names':set(),'uncertain':False})
+        if n: item['names'].add(n)
+        if row['warning'] or row['kind'] not in ('PART','DRAWING'): item['uncertain']=True
+    if not parts: raise RuntimeError('EMPTY_MASTER')
+    names=Counter(k for item in parts.values() for k in {namekey(n) for n in item['names']})
+    capture={}
+    sheets=workbook_com(base/'IPS_INPUT'/'IPR_PACKAGE.xlsx','IPR',lambda role,i:None,capture)
+    indexes={}
+    for target,(start,pc,nc) in LAYOUT.items():
+        matches=[e for _,e in sheets if target in e['target_candidates']]
+        if len(matches)!=1 or matches[0]['status']=='READ_ERROR' or len(capture.get(target,[]))!=1:
+            indexes[target]=None; continue
+        pidx={}; nidx={}
+        for r,cells in capture[target][0].items():
+            if r<start: continue
+            p=identity(cells.get(pc,('',False))[0]) if pc else ''
+            n=identity(cells.get(nc,('',False))[0])
+            if p: pidx.setdefault(p,[]).append(r)
+            if n: nidx.setdefault(namekey(n),[]).append(r)
+        indexes[target]=(pidx,nidx) if pidx or nidx else None
+    out=base/'IPS_RESULT'/'DETAIL_DATA'
+    matrix=[]; issues=[]; stats={t:Counter() for t in LAYOUT}
+    for p,item in sorted(parts.items()):
+        keys={namekey(n) for n in item['names']}
+        record={'part_number':p,'part_name':' / '.join(sorted(item['names']))}
+        for target,(_,pc,nc) in LAYOUT.items():
+            idx=indexes[target]; evidence=[]
+            if idx is None: status='R01_SHEET_UNAVAILABLE'
+            else:
+                pidx,nidx=idx
+                evidence=sorted({r for k in keys for r in nidx.get(k,[])})
+                if pc and p in pidx:
+                    status='PRESENT_PN'; evidence=pidx[p]
+                elif item['uncertain'] or not keys or len(keys)>1: status='R01_MASTER_UNCERTAIN'
+                elif pc: status='R02_NAME_MATCH' if evidence else 'E01_CANDIDATE'
+                elif evidence: status='R02_HOMONYM' if any(names[k]>1 for k in keys) else 'R02_NAME_MATCH'
+                else: status='E01_CANDIDATE_NAME_ONLY'
+            record[target]=status
+            record[target+'_rows']=';'.join(map(str,evidence))
+            stats[target][status]+=1
+            if status!='PRESENT_PN': issues.append([p,record['part_name'],target,status,record[target+'_rows']])
+        matrix.append(record)
+    def safe(v):
+        v=str(v)
+        return "'"+v if v.lstrip().startswith(('=','+','-','@')) or v.startswith(('\t','\r','\n')) else v
+    def write(name,headers,rows):
+        with (out/name).open('w',encoding='utf-8-sig',newline='') as f:
+            w=csv.writer(f); w.writerow(headers)
+            w.writerows([safe(v) for v in row] for row in rows)
+    headers=['part_number','part_name']+[x for t in LAYOUT for x in (t,t+'_rows')]
+    write('PART_COVERAGE_MATRIX.csv',headers,([r[h] for h in headers] for r in matrix))
+    write('MISSING_REVIEW.csv',['part_number','part_name','sheet','status','candidate_rows'],issues)
+    summary={'version':VERSION,'unique_parts':len(parts),'unidentified_master_rows':unresolved,'excluded_parts':0,'sheets':{t:dict(stats[t]) for t in LAYOUT},'unavailable_sheets':[t for t in LAYOUT if indexes[t] is None],'all_four_no_match_candidates':sum(all(r[t].startswith('E01') for t in LAYOUT) for r in matrix),'status':'REVIEW_REQUIRED'}
+    (out/'COVERAGE_SUMMARY.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2),encoding='utf-8')
+    return summary
+
+def integrated(base):
+    start=time.monotonic()
+    source=base/'INPUT'
+    master=base/'cadpart_handle.py'
+    ipr=base/'IPS_INPUT'/'IPR_PACKAGE.xlsx'
+    if not master.is_file(): raise RuntimeError('MASTER_MISSING')
+    if not ipr.is_file(): raise RuntimeError('IPR_MISSING')
+    paths=sorted(p for p in source.rglob('*') if p.is_file() and p.suffix.lower()=='.dwg')
+    if not paths: raise RuntimeError('NO_DWG')
+    out=base/'IPS_RESULT'
+    out.mkdir(exist_ok=True)
+    # Fresh isolated workspace prevents reuse of previous BOM or unrelated DWGs.
+    with tempfile.TemporaryDirectory(prefix='IPS_RUN_',dir=str(base)) as tmp:
+        work=Path(tmp)
+        shutil.copy2(master,work/master.name)
+        cadinput=work/'CAD_INPUT'
+        cadinput.mkdir()
+        for p in paths:
+            dest=cadinput/p.relative_to(source)
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copy2(p,dest)
+        print(f'{VERSION} | DWG {len(paths)} | CAD EXTRACTION',flush=True)
+        proc=subprocess.run([sys.executable,str(work/master.name)],cwd=str(work))
+        cadout=work/'CAD_RESULT'
+        detail=cadout/'DETAIL_DATA'
+        if proc.returncode or not (detail/'LATEST_RUN.txt').is_file():
+            raise RuntimeError('CAD_FAILED')
+        latest=(detail/'LATEST_RUN.txt').read_text(encoding='utf-8').strip()
+        if Path(latest).name!=latest or not latest: raise RuntimeError('INVALID_RUN')
+        scan=json.loads((detail/latest/'PORTABLE_REPORT.json').read_text(encoding='utf-8'))
+        if scan.get('drawings')!=len(paths) or scan.get('scanned')!=len(paths) or scan.get('failures'):
+            raise RuntimeError('CAD_INCOMPLETE')
+        bom=cadout/'BOM_HIERARCHY.xlsx'
+        if not bom.is_file(): raise RuntimeError('BOM_MISSING')
+        # Preserve each successful extraction locally, without overwriting old results.
+        archive=Path(tempfile.mkdtemp(prefix='CAD_RUN_',dir=str(out)))
+        shutil.copytree(cadout,archive/'CAD_RESULT')
+        report=run(base,bom)
+        result=coverage(base,detail/latest) if not report['summary']['read_errors'] else None
+        errors=[]
+        for role,entries in report['workbooks'].items():
+            if isinstance(entries,dict):
+                errors.append(role+':'+entries.get('error_type','UNKNOWN'))
+            else:
+                errors.extend(role+':S'+str(e['sheet_id'])+':'+e.get('error_type','UNKNOWN') for e in entries if e['status']=='READ_ERROR')
+        print(f'{VERSION} | DWG {len(paths)} | CAD COMPLETE | STRUCTURE {report["summary"]["status"]} | ERR {",".join(errors) or "0"} | ELAPSED {time.monotonic()-start:.2f}s')
+        if result:
+            print(f'{VERSION} | DWG {len(paths)} | PARTS {result["unique_parts"]} | UNIDENTIFIED {result["unidentified_master_rows"]} | '+ ' | '.join(t+':'+str(sum(v for k,v in result['sheets'][t].items() if k.startswith('E01'))) for t in LAYOUT)+' | REVIEW_REQUIRED')
+        return int(bool(report['summary']['read_errors']) or bool(result and result['unavailable_sheets']))
+if __name__=='__main__':
+    try: sys.exit(integrated(Path(__file__).resolve().parent))
+    except Exception as e:
+        print(f'{VERSION} | STOP | {str(e) if isinstance(e,RuntimeError) else type(e).__name__}')
+        sys.exit(1)
