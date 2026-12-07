@@ -1,0 +1,9 @@
+"""V0.9.0 full CAD extraction and single IPR validation."""
+from pathlib import Path
+import sys
+from ips_validator import integrated, VERSION
+if __name__=='__main__':
+    try: sys.exit(integrated(Path(__file__).resolve().parent))
+    except Exception as e:
+        print(f'{VERSION} | STOP | {str(e) if isinstance(e,RuntimeError) else type(e).__name__}')
+        sys.exit(1)
