@@ -1,0 +1,1979 @@
+"""IPS VERIFICATION ENGINE V0.9.1.6 -- read-only structure discovery."""
+import csv, json, re, time, zipfile, posixpath, sys, shutil, subprocess, tempfile, hashlib
+from pathlib import Path
+from datetime import datetime
+from collections import Counter
+from difflib import SequenceMatcher
+import xml.etree.ElementTree as ET
+VERSION='V0.9.1.6'
+N='{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+R='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
+ALIASES={'part_number':['품번','품목번호','부품번호','partnumber','partno','pn'], 'part_name':['품명','품목명','부품명','partname','nomenclature'], 'drawing_number':['도면번호','drawingnumber','drawingno'], 'quantity':['수량','quantity','qty','qpa','소요량','누적수량'], 'parent':['상위품번','상위품목','상위품목번호','parent','parentpartnumber'], 'level':['level','레벨','계층','계층수준']}
+TARGETS={'GBL':['gbl'], 'LCN Family Tree':['lcnfamilytree'], 'FMECA':['fmeca'], 'RAM Matrix':['rammatrix']}
+def norm(s): return re.sub(r'[^0-9a-z가-힣]','',str(s).lower())
+def colnum(s):
+    n=0
+    for c in s: n=n*26+ord(c)-64
+    return n
+def addr(s):
+    m=re.fullmatch(r'([A-Z]+)([0-9]+)',s.replace('$',''))
+    if not m: raise ValueError('invalid cell reference')
+    return int(m[2]),colnum(m[1])
+def fields(s):
+    k=norm(s)
+    return [f for f,a in ALIASES.items() if k in a]
+def discover(z, path, shared):
+    rows={}; merges=[]; formulas=0
+    with z.open(path) as stream:
+        for _,e in ET.iterparse(stream,events=('end',)):
+            if e.tag==N+'row':
+                r=int(e.get('r','0')); cells={}
+                for c in e.findall(N+'c'):
+                    if not c.get('r'): continue
+                    rr,cc=addr(c.get('r')); v=c.findtext(N+'v',''); t=c.get('t'); formula=c.find(N+'f') is not None
+                    if t=='s': v=shared[int(v)] if v else ''
+                    elif t=='inlineStr': v=''.join(x.text or '' for x in c.iter(N+'t'))
+                    if formula: formulas+=1
+                    if v.strip() or formula: cells[cc]=(v,formula)
+                if cells: rows[r]=cells
+                e.clear()
+            elif e.tag==N+'mergeCell': merges.append(e.get('ref','')); e.clear()
+    return analyze(rows, merges, formulas)
+def analyze(rows, merges, formulas):
+    # Candidate windows, never infer a confirmed schema from heuristic evidence.
+    hits={r:{c:fields(v) for c,(v,f) in cells.items() if not f and fields(v)} for r,cells in rows.items() if r<=200}
+    candidates=[]
+    for start in sorted(hits):
+        if not hits[start]: continue
+        for depth in (1,2,3):
+            end=start+depth-1; mapping={}
+            for r in range(start,end+1):
+                for c,fs in hits.get(r,{}).items():
+                    for f in fs: mapping.setdefault(f,set()).add(c)
+            # Combine vertically stacked labels, including merged header anchors.
+            for c in {c for r in range(start,end+1) for c in rows.get(r,{})}:
+                labels=[]
+                for r in range(start,end+1):
+                    item=rows.get(r,{}).get(c)
+                    if item is None:
+                        for ref in merges:
+                            a,b=(ref.split(':')+[ref])[:2]; r1,c1=addr(a); r2,c2=addr(b)
+                            if r1<=r<=r2 and c1<=c<=c2 and r1>=start:
+                                item=rows.get(r1,{}).get(c1); break
+                    if item and not item[1] and (not labels or labels[-1]!=item[0]): labels.append(item[0])
+                for f in fields(''.join(labels)): mapping.setdefault(f,set()).add(c)
+            if mapping:
+                score=len(mapping)*4+int('part_number' in mapping)*3+int('part_name' in mapping)*2-depth
+                candidates.append((score,start,end,{k:sorted(v) for k,v in mapping.items()}))
+    candidates.sort(key=lambda x:(-x[0],x[1],x[2])); best=candidates[0] if candidates else None
+    data=[]
+    if best:
+        cols=set(sum(best[3].values(),[]))
+        data=[r for r,cells in rows.items() if r>best[2] and cols.intersection(cells)]
+    return {'status':'CANDIDATE' if best and len(best[3])>=2 else 'UNCERTAIN','nonempty_rows':len(rows),'last_nonempty_row':max(rows,default=None),'max_used_column':max((max(c) for c in rows.values()),default=0),'formula_cells':formulas,'merged_ranges':merges,'header_candidates':[{'score':s,'start':a,'end':b,'columns':m} for s,a,b,m in candidates[:5]],'data_start_candidate':min(data,default=None),'data_end_candidate':max(data,default=None),'candidate_data_rows':len(data),'limitations':['header_scan_first_200_rows','header_depth_max_3','data_bounds_may_include_footer','all_mappings_require_confirmation']}
+def workbook_xml(path, role, progress):
+    with zipfile.ZipFile(path) as z:
+        root=ET.fromstring(z.read('xl/workbook.xml')); rel=ET.fromstring(z.read('xl/_rels/workbook.xml.rels')); links={e.get('Id'):e for e in rel}; shared=[]
+        if 'xl/sharedStrings.xml' in z.namelist():
+            with z.open('xl/sharedStrings.xml') as stream:
+                for _,e in ET.iterparse(stream,events=('end',)):
+                    if e.tag==N+'si': shared.append(''.join(t.text or '' for t in e.iter(N+'t'))); e.clear()
+        out=[]
+        for i,s in enumerate(root.findall('.//'+N+'sheet'),1):
+            name=s.get('name',''); key=norm(name); matches=[k for k,a in TARGETS.items() if key in a]; entry={'sheet_id':i,'target_candidates':matches,'visibility':s.get('state','visible')}
+            if role=='IPR' and not matches:
+                entry['status']='SKIP'
+                out.append((name,entry)); progress(role,i)
+                continue
+            try:
+                link=links[s.get(R+'id')]; target=link.get('Target',''); p=target.lstrip('/') if target.startswith('/') else posixpath.normpath(posixpath.join('xl',target))
+                if not link.get('Type','').endswith('/worksheet'): entry['status']='UNSUPPORTED_SHEET_TYPE'
+                else: entry.update(discover(z,p,shared))
+            except Exception as e: entry.update(status='READ_ERROR',error_type=type(e).__name__)
+            out.append((name,entry)); progress(role,i)
+        return out
+def fmeca_structure_probe(sheet, rows, columns=(3,4), start=7):
+    # Local-only diagnostics; never modify workbook or infer exclusions from style.
+    records=[]; errors=Counter(); groups=Counter(); anchors=[]
+    def get(fn):
+        try: return fn()
+        except Exception as e:
+            errors[type(e).__name__]+=1
+            return None
+    for r,cells in sorted(rows.items()):
+        for c,(v,f) in cells.items():
+            if norm(v)=='fmi': anchors.append([r,c])
+    # Inspect C/D for every populated row, and all populated header-neighborhood cells.
+    near={rr for r,c in anchors for rr in range(max(1,r-6),r+7)}
+    near.update(range(1,start))
+    for r,cells in sorted(rows.items()):
+        cols=set(columns)
+        if r in near: cols.update(cells)
+        for c in sorted(cols):
+            cell=sheet.Cells(r,c)
+            raw=cells.get(c,('',False))[0]
+            displayed=get(lambda: cell.Text)
+            merged=get(lambda: bool(cell.MergeCells))
+            area=get(lambda: cell.MergeArea) if merged else None
+            address=get(lambda: str(area.Address)) if area is not None else ''
+            anchor_row=get(lambda: int(area.Row)) if area is not None else r
+            anchor_col=get(lambda: int(area.Column)) if area is not None else c
+            height=get(lambda: int(area.Rows.Count)) if area is not None else 1
+            width=get(lambda: int(area.Columns.Count)) if area is not None else 1
+            bold=get(lambda: cell.Font.Bold)
+            color=get(lambda: cell.Interior.Color)
+            align=get(lambda: cell.HorizontalAlignment)
+            rh=get(lambda: cell.RowHeight)
+            border=get(lambda: cell.Borders(9).LineStyle)
+            kind='FMI_HEADER' if norm(raw)=='fmi' else 'BLANK' if not identity(raw) else 'TEXT'
+            fingerprint=json.dumps([c,merged,height,width,bold,color,align,rh,border],ensure_ascii=False,default=str)
+            groups[(kind,fingerprint)]+=1
+            records.append([r,c,raw,displayed,kind,merged,address,anchor_row,anchor_col,height,width,bold,color,align,rh,border,fingerprint])
+    return records,{'status':'PARTIAL' if errors else 'COMPLETE','anchors':anchors,'inspected_cells':len(records),'property_errors':dict(errors),'style_groups':[{'kind':k,'fingerprint':f,'count':n} for (k,f),n in groups.items()]}
+
+def workbook_com(path, role, progress, capture=None):
+    import pythoncom
+    import win32com.client
+    pythoncom.CoInitialize()
+    app=None; book=None
+    try:
+        app=win32com.client.DispatchEx('Excel.Application')
+        app.Visible=False
+        app.DisplayAlerts=False
+        app.EnableEvents=False
+        app.AutomationSecurity=3
+        book=app.Workbooks.Open(str(path.resolve()),UpdateLinks=0,ReadOnly=True,IgnoreReadOnlyRecommended=True,AddToMru=False)
+        if not book.ReadOnly: raise RuntimeError('NOT_READ_ONLY')
+        out=[]
+        for i in range(1,book.Sheets.Count+1):
+            sheet=book.Sheets(i)
+            name=str(sheet.Name)
+            matches=[k for k,a in TARGETS.items() if norm(name) in a]
+            entry={'sheet_id':i,'target_candidates':matches,'visibility':{ -1:'visible',0:'hidden',2:'veryHidden'}.get(sheet.Visible,'unknown'),'reader':'EXCEL_COM'}
+            if role=='IPR' and not matches:
+                entry['status']='SKIP'
+            else:
+                try:
+                    used=sheet.UsedRange
+                    r0=int(used.Row); c0=int(used.Column)
+                    nr=int(used.Rows.Count); nc=int(used.Columns.Count)
+                    if nr*nc>10000000: raise RuntimeError('USED_RANGE_TOO_LARGE')
+                    rows={}; merges=set(); formulas=0
+                    chunk=max(1,min(1000,100000//max(1,nc)))
+                    for offset in range(0,nr,chunk):
+                        count=min(chunk,nr-offset)
+                        region=sheet.Range(sheet.Cells(r0+offset,c0),sheet.Cells(r0+offset+count-1,c0+nc-1))
+                        values=region.Value2; fs=region.Formula
+                        if count==1 and nc==1: values=((values,),); fs=((fs,),)
+                        for j,line in enumerate(values):
+                            cells={}
+                            for k,v in enumerate(line):
+                                f=fs[j][k]; formula=isinstance(f,str) and f.startswith('=')
+                                if formula: formulas+=1
+                                if v is not None and str(v).strip() or formula:
+                                    cells[c0+k]=('' if v is None else str(v),formula)
+                            if cells: rows[r0+offset+j]=cells
+                    # Inspect merged areas in header region only, avoiding per-cell COM over data.
+                    for r in range(r0,min(r0+nr,201)):
+                        c=c0
+                        while c<c0+nc:
+                            cell=sheet.Cells(r,c)
+                            if cell.MergeCells:
+                                area=cell.MergeArea
+                                merges.add(str(area.Address).replace('$',''))
+                                c=max(c+1,int(area.Column)+int(area.Columns.Count))
+                            else: c+=1
+                    if capture is not None:
+                        capture.setdefault(matches[0],[]).append(rows)
+                        if role=='IPR' and matches[0]=='FMECA':
+                            try: capture['_FMECA_STRUCTURE_PROBE']=fmeca_structure_probe(sheet,rows)
+                            except Exception as e: capture['_FMECA_STRUCTURE_PROBE']=([],{'status':'PROBE_ERROR','error_type':type(e).__name__})
+                    entry.update(analyze(rows,sorted(merges),formulas))
+                    entry['limitations'].append('COM_merge_scan_first_200_rows_only')
+                except Exception as e:
+                    entry.update(status='READ_ERROR',error_type=type(e).__name__,error_stage='COM_SHEET')
+            out.append((name,entry)); progress(role,i)
+        return out
+    finally:
+        try:
+            if book is not None: book.Close(SaveChanges=False)
+        finally:
+            try:
+                if app is not None: app.Quit()
+            finally: pythoncom.CoUninitialize()
+
+def workbook(path, role, progress):
+    if role=='IPR':
+        return workbook_com(path,role,progress)
+    try: return workbook_xml(path,role,progress)
+    except zipfile.BadZipFile: return workbook_com(path,role,progress)
+
+def run(base, bom_path):
+    start=time.monotonic(); inp=base/'IPS_INPUT'; out=base/'IPS_RESULT'/'DETAIL_DATA'; out.mkdir(parents=True,exist_ok=True)
+    def progress(role,i): print('\r%s | %s sheet %d | %.1fs'%(VERSION,role,i,time.monotonic()-start),end='',flush=True)
+    report={'version':VERSION,'mode':'STRUCTURE_ONLY','excluded_parts':0,'workbooks':{},'target_status':{}}; local=[]; errors=0
+    for role,filename in [('BOM','BOM_HIERARCHY.xlsx'),('IPR','IPR_PACKAGE.xlsx')]:
+        try:
+            sheets=workbook(bom_path if role=='BOM' else inp/filename,role,progress); report['workbooks'][role]=[e for _,e in sheets]; local.extend((role,e['sheet_id'],name) for name,e in sheets)
+        except Exception as e: report['workbooks'][role]={'status':'READ_ERROR','error_type':type(e).__name__}; errors+=1
+    ipr=report['workbooks'].get('IPR',[]); ipr=ipr if isinstance(ipr,list) else []
+    for t in TARGETS:
+        ids=[e['sheet_id'] for e in ipr if t in e['target_candidates']]; report['target_status'][t]={'sheet_ids':ids,'status':'UNIQUE_CANDIDATE' if len(ids)==1 else 'MISSING_OR_AMBIGUOUS'}
+    entries=[e for v in report['workbooks'].values() if isinstance(v,list) for e in v]; errors+=sum(e['status']=='READ_ERROR' for e in entries); uncertain=sum(e['status'] not in ('CANDIDATE','SKIP') for e in entries)+sum(v['status']!='UNIQUE_CANDIDATE' for v in report['target_status'].values())
+    skipped=sum(e['status']=='SKIP' for e in entries); analyzed=len(entries)-skipped
+    report['summary']={'sheets':len(entries),'analyzed':analyzed,'skipped':skipped,'read_errors':errors,'uncertain':uncertain,'status':'READ_ERROR' if errors else 'REVIEW_REQUIRED'}
+    (out/'STRUCTURE_DIAGNOSTIC.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+    with (out/'LOCAL_ONLY_SHEET_NAMES.csv').open('w',encoding='utf-8-sig',newline='') as f:
+        w=csv.writer(f); w.writerow(['role','sheet_id','sheet_name']); w.writerows(local)
+    print('\r'+f'{VERSION} | SHEETS {len(entries)} | ANALYZED {analyzed} | SKIP {skipped} | READ_ERRORS {errors} | UNCERTAIN {uncertain} | {report["summary"]["status"]} | {time.monotonic()-start:.2f}s'+' '*12)
+    return report
+LAYOUT={'GBL':(4,6,5),'LCN Family Tree':(28,13,6),'FMECA':(7,None,4),'RAM Matrix':(8,None,7)}
+def identity(v): return str(v or '').strip()
+def namekey(v): return ' '.join(identity(v).split()).casefold()
+def compact(v): return re.sub(r'\s+','',namekey(v))
+def split_failure_identifier(value):
+    # Preserve exact-name priority in failure_matches. Only strip a complete
+    # terminal reference-designator list before a recognized failure suffix.
+    m=re.fullmatch(r'(.+?)[(（]([^()（）]+)[)）](고장|기능상실|기능고장|단락|단선|작동불량|동작불량|파손|불량|기능저하)',value,re.I)
+    if not m: return value,''
+    identifier=m.group(2)
+    token=r'(?:[a-z]{1,5}-?[0-9]+[a-z]?|[0-9]+)'
+    item=token+r'(?:[~～〜–—-]'+token+r')?'
+    if not re.fullmatch(item+r'(?:[,，;/；、]'+item+r')*',identifier,re.I):
+        return value,''
+    return m.group(1)+m.group(3),identifier
+
+def failure_matches(text, dictionary):
+    # Match a complete known name followed by a recognized failure expression.
+    # Prefer longest prefix; do not infer shorter embedded component names.
+    value=compact(text)
+    suffixes=('고장','기능상실','기능고장','단락','단선','작동불량','동작불량','파손','불량','기능저하')
+    candidates=[k for k in dictionary if k and (value==k or any(value==k+x for x in suffixes))]
+    if not candidates:
+        stripped, identifiers = split_failure_identifier(value)
+        if identifiers:
+            candidates=[k for k in dictionary if k and (stripped==k or any(stripped==k+x for x in suffixes))]
+    if not candidates: return []
+    longest=max(map(len,candidates))
+    return [k for k in candidates if len(k)==longest]
+def failure_name_candidate(text):
+    value=compact(text)
+    value,_=split_failure_identifier(value)
+    for suffix in sorted(('고장','기능상실','기능고장','단락','단선','작동불량','동작불량','파손','불량','기능저하'),key=len,reverse=True):
+        if value.endswith(suffix) and len(value)>len(suffix):
+            return value[:-len(suffix)]
+    return value
+
+def similarity(a,b):
+    # Explicit spelling variant is a suggestion only, never an accepted alias.
+    if {a,b}=={'가스켓','개스킷'}: return 1.0,'SPELLING_VARIANT'
+    if min(len(a),len(b))<3: return 0.0,''
+    return SequenceMatcher(None,a,b,autojunk=False).ratio(),'TEXT_SIMILARITY'
+
+def pn_tokens(value, parts):
+    value=identity(value)
+    if not value: return []
+    if value in parts: return [value]
+    return list(dict.fromkeys(x.strip() for x in value.splitlines() if x.strip()))
+
+def filtered_rows(rows,target):
+    start,pc,nc=LAYOUT[target]
+    pn_headers={'품번','품목번호','부품번호','partnumber','partno','pn'}
+    name_headers={'품명','품목명','부품명','partname','nomenclature'}
+    failure_headers={'고장형태','고장모드','고장유형','failuremode','failuremodes'}
+    def signature(cells):
+        return tuple(sorted((c,norm(v)) for c,(v,f) in cells.items() if not f and v))
+    templates={signature(cells) for r,cells in rows.items() if r<start and
+               (norm(cells.get(nc,('',False))[0]) in name_headers|failure_headers or
+                (pc and norm(cells.get(pc,('',False))[0]) in pn_headers))}
+    fmeca_titles={norm(cells.get(nc,('',False))[0]) for r,cells in rows.items() if r<start and norm(cells.get(nc,('',False))[0])} if target=='FMECA' else set()
+    result={}; skipped=[]
+    for r,cells in rows.items():
+        if r<start: continue
+        p=norm(cells.get(pc,('',False))[0]) if pc else ''
+        n=norm(cells.get(nc,('',False))[0])
+        hits=sum(bool(fields(v)) for v,f in cells.values() if not f)
+        header=(signature(cells) in templates or
+                (pc and p in pn_headers and (n in name_headers or hits>=2)) or
+                (not pc and n in name_headers|failure_headers and hits>=2))
+        if target=='FMECA' and n and (n in failure_headers|name_headers or (n in fmeca_titles and hits>=1)):
+            header=True
+        if header: skipped.append(r)
+        else: result[r]=cells
+    return result,sorted(skipped)
+
+def ram_fmi_rows(rows):
+    def visible(v):
+        return re.sub(r'[\s\u200b\u200c\u200d\ufeff]+','',identity(v))
+    anchors=sorted(r for r,cells in rows.items() if visible(cells.get(6,('',False))[0]).casefold()=='fmi')
+    audit=[]; skipped=[]
+    if not anchors:
+        clean,skipped=filtered_rows(rows,'RAM Matrix')
+        return clean,skipped,audit,'FMI_HEADER_MISSING_FALLBACK'
+    first=anchors[0]; clean={}
+    for r,cells in sorted(rows.items()):
+        f=visible(cells.get(6,('',False))[0])
+        g=identity(cells.get(7,('',False))[0])
+        if r<first: continue
+        if f.casefold()=='fmi':
+            reason='FMI_HEADER'; skipped.append(r)
+        elif not f: reason='FMI_BLANK'
+        elif not g: reason='FAILURE_TEXT_BLANK'
+        else:
+            clean[r]=cells; reason='FMI_DATA_ROW'
+        audit.append([r,'G'+str(r),g,str(first),'KEEP' if r in clean else 'EXCLUDE',reason])
+    return clean,skipped,audit,'FMI_HEADER_FOUND'
+
+def ram_partial_headers(rows, dictionary, probe=()):
+    start,_,col=LAYOUT['RAM Matrix']
+    def signature(cells):
+        return tuple(sorted((c,compact(v)) for c,(v,f) in cells.items() if not f and compact(v)))
+    templates={}
+    for r,cells in sorted(rows.items()):
+        if r>=start: continue
+        value=compact(cells.get(col,('',False))[0])
+        if not value or failure_matches(value,dictionary): continue
+        key=signature(cells)
+        if key: templates.setdefault(key,[]).append(r)
+    physical={(p[0],p[1]):p for p in probe}
+    def shape(r):
+        p=physical.get((r,col))
+        if not p or any(x is None for x in p[9:16]): return None
+        return tuple(p[5:6]+p[9:16])
+    excluded=[]; audit=[]
+    for r,cells in sorted(rows.items()):
+        if r<start: continue
+        raw=identity(cells.get(col,('',False))[0])
+        if not raw: continue
+        if failure_matches(raw,dictionary): continue
+        key=signature(cells)
+        exact=templates.get(key,[])
+        # Partial rows may contain fewer populated cells than the original.
+        # Require identical G text and at least one additional aligned cell,
+        # or an exact full-row signature with at least two populated cells.
+        partial=[]
+        if not exact and len(key)>=2:
+            for template,rr in templates.items():
+                if (col,compact(raw)) in template and set(key).issubset(set(template)):
+                    partial.extend(rr)
+        refs=exact or partial
+        structural=[t for template,rr in templates.items() if (col,compact(raw)) in template for t in rr if shape(r) is not None and shape(r)==shape(t)]
+        if structural and not (refs and len(key)>=2):
+            excluded.append(r)
+            audit.append([r,'G'+str(r),raw,';'.join(map(str,structural)),'EXCLUDE','HEADER_TEXT_AND_STRUCTURE'])
+        elif refs and len(key)>=2:
+            excluded.append(r)
+            audit.append([r,'G'+str(r),raw,';'.join(map(str,refs)),'EXCLUDE','EXACT_ROW' if exact else 'PARTIAL_ROW_SUBSET'])
+        elif refs or any((col,compact(raw)) in t for t in templates):
+            audit.append([r,'G'+str(r),raw,';'.join(map(str,refs)),'KEEP','INSUFFICIENT_HEADER_EVIDENCE'])
+    return excluded,audit
+
+def fmeca_header_blocks(rows, probe=()):
+    def sig(r):
+        return tuple(sorted((c,compact(v)) for c,(v,f) in rows.get(r,{}).items() if not f and compact(v)))
+    anchors=sorted((r,c) for r,cells in rows.items() for c,(v,f) in cells.items() if not f and norm(v)=='fmi')
+    cols={c for r,c in anchors}
+    if len(cols)!=1: return [],set(),{'status':'ANCHOR_MISSING_OR_AMBIGUOUS','anchor_columns':sorted(cols)}
+    first=anchors[0][0]; col=anchors[0][1]
+    # Initial header is bounded by the already confirmed first data row (7).
+    # No fixed header height; only exact repeated nonempty row signatures are learned.
+    offsets=[r-first for r in sorted(rows) if r<LAYOUT['FMECA'][0] and sig(r)]
+    repeated=[r for r,c in anchors if r!=first]
+    learned=[o for o in offsets if o==0 or any(sig(r+o)==sig(first+o) for r in repeated)]
+    if 0 not in learned: learned.append(0)
+    learned.sort()
+    # Learn structural offsets only from initial pre-data rows, and require
+    # repeated text evidence in D or C plus matching physical structure.
+    physical={(p[0],p[1]):p for p in probe}
+    def shape(r,c):
+        p=physical.get((r,c))
+        return tuple(p[5:6]+p[9:16]) if p else None
+    def structural_match(r,o):
+        t=first+o; q=r+o
+        if not sig(t) or not sig(q): return False
+        # A matching nonempty failure-column header is required; style alone
+        # cannot exclude a real component row.
+        d=compact(rows.get(t,{}).get(4,('',False))[0])
+        if not d or d!=compact(rows.get(q,{}).get(4,('',False))[0]): return False
+        return all(shape(t,c) is not None and shape(t,c)==shape(q,c) for c in (col,4))
+    structural_offsets=[o for o in offsets if o not in learned and any(structural_match(r,o) for r in repeated)]
+    learned=sorted(set(learned+structural_offsets))
+    blocks=[]; excluded=set()
+    for anchor,c in anchors:
+        matched=[anchor+o for o in learned if sig(anchor+o) and (sig(anchor+o)==sig(first+o) or structural_match(anchor,o))]
+        matched=sorted(set(matched+[anchor]))
+        excluded.update(matched)
+        blocks.append([anchor,col,min(matched),max(matched),';'.join(map(str,matched)),'ANCHORED_TEXT_OR_STRUCTURE'])
+    return blocks,excluded,{'status':'EXACT_PATTERN','anchor_column':col,'first_anchor':first,'learned_offsets':learned,'structural_offsets':structural_offsets,'template_rows':[{'offset':o,'cells':list(sig(first+o))} for o in learned]}
+
+def fmeca_select_rows(rows, probe=()):
+    # Exact header token, not a project-specific FMI code pattern.
+    headers=[(r,c) for r,cells in rows.items() for c,(v,f) in cells.items() if not f and norm(v)=='fmi']
+    cols={c for r,c in headers}
+    clean,skipped=filtered_rows(rows,'FMECA')
+    blocks,block_rows,pattern=fmeca_header_blocks(rows,probe)
+    audit=[]; excluded=[]
+    if len(cols)!=1:
+        status='FMI_HEADER_MISSING' if not cols else 'FMI_HEADER_AMBIGUOUS'
+        for r,cells in sorted(clean.items()):
+            d=identity(cells.get(4,('',False))[0])
+            if d: audit.append([r,'', '',d,'INCLUDE_FALLBACK',status])
+        return clean,skipped,excluded,audit,status,blocks,pattern
+    col=next(iter(cols))
+    header_rows={r for r,c in headers if c==col}
+    first=min(header_rows)
+    result={}; status='FMI_HEADER_FOUND'
+    for r,cells in sorted(rows.items()):
+        if r<first and r not in block_rows: continue
+        raw=identity(cells.get(col,('',False))[0])
+        d=identity(cells.get(4,('',False))[0])
+        visible=re.sub(r'[\s\u200b\u200c\u200d\ufeff]+','',raw)
+        if r in block_rows or r in header_rows or r in skipped:
+            decision='EXCLUDE'; reason='HEADER_BLOCK' if r in block_rows else 'REPEATED_HEADER'
+            if r>=7: skipped.append(r)
+        elif r<7:
+            continue
+        elif not visible:
+            decision='EXCLUDE'; reason='FMI_BLANK'
+        elif not d:
+            decision='EXCLUDE'; reason='FAILURE_TEXT_BLANK'
+        else:
+            decision='INCLUDE'; reason='FMI_DATA_ROW'; result[r]=cells
+        audit.append([r,col,raw,d,decision,reason])
+        if decision=='EXCLUDE': excluded.append([r,'D'+str(r),d,reason,col,raw])
+    return result,sorted(set(skipped)),excluded,audit,status,blocks,pattern
+
+def cad_edges(master):
+    edges=set(); stack={}
+    for item in master:
+        try: level=int(item.get('level',''))
+        except (ValueError,TypeError): stack.clear(); continue
+        if level<0: stack.clear(); continue
+        for k in list(stack):
+            if k>=level: del stack[k]
+        p=identity(item.get('part_number'))
+        parent=stack.get(level-1)
+        if p and parent and p!=parent and item.get('kind')=='PART' and not item.get('warning'):
+            edges.add((parent,p))
+        stack[level]=p if item.get('kind') in ('PART','DRAWING') else ''
+    return edges
+
+def direct_edges(detail,parts):
+    titles=detail/'DRAWING_TITLE_RESULTS.csv'
+    occurrences=detail/'DIRECT_BOM_OCCURRENCES.csv'
+    if not titles.is_file() or not occurrences.is_file(): return set(),'FILES_MISSING'
+    def read(path):
+        with path.open(encoding='utf-8-sig',newline='') as f: return list(csv.DictReader(f))
+    owners={}
+    for t in read(titles):
+        idx=identity(t.get('drawing_index'))
+        p=identity(t.get('drawing_part_number'))
+        if idx and p: owners.setdefault(idx,set()).add(p)
+    verified=set()
+    for t in read(titles):
+        idx=identity(t.get('drawing_index'))
+        p=identity(t.get('drawing_part_number'))
+        if t.get('status')=='FOUND' and p in parts and owners.get(idx)=={p}:
+            verified.add((idx,p))
+    mapping=dict(verified)
+    edges=set()
+    for o in read(occurrences):
+        p=mapping.get(identity(o.get('parent_drawing_index')))
+        c=identity(o.get('child_part_number'))
+        if p and c in parts and p!=c: edges.add((p,c))
+    return edges,'AVAILABLE'
+
+def gbl_context(parts,rows,edges):
+    blocks=[]; block=[]; prev=None
+    for row,cells in sorted(rows.items()):
+        tokens=pn_tokens(cells.get(6,('',False))[0],parts)
+        if not tokens: continue
+        raw=identity(cells.get(1,('',False))[0])
+        m=re.fullmatch(r'([0-9]+)(?:[.]0+)?',raw)
+        seq=int(m.group(1)) if m else None
+        if seq==1 and prev is not None and prev>1 and block:
+            blocks.append(block); block=[]
+        block.append((row,tokens,seq))
+        if seq is not None: prev=seq
+    if block: blocks.append(block)
+    contexts={}
+    for idx,block in enumerate(blocks,1):
+        first,tokens,seq=block[0]
+        parent=tokens[0] if len(tokens)==1 and seq==1 else ''
+        supported=bool(parent and any((parent,p) in edges for _,tt,_ in block[1:] for p in tt))
+        for row,tt,num in block:
+            for p in tt:
+                role='ASSEMBLY' if supported and row==first and p==parent else 'CHILD' if supported and (parent,p) in edges else 'UNKNOWN'
+                contexts[(row,p)]=(idx,parent if supported else '',role)
+    return contexts
+
+def gbl_detail(parts, rows, edges, repeat_review, direct):
+    findings=[]; bypn={}; byname={}; unmatched=[]
+    for p,item in parts.items():
+        for n in item['names']: byname.setdefault(namekey(n),set()).add(p)
+    def add(code,row,col,p,actual,expected,basis):
+        findings.append([code,row,col+str(row),p,actual,expected,basis])
+    for row,cells in sorted(rows.items()):
+        if row<4: continue
+        raw=identity(cells.get(6,('',False))[0]); n=identity(cells.get(5,('',False))[0])
+        tokens=pn_tokens(raw,parts)
+        if not tokens and not n: continue
+        if not tokens: add('E11_CANDIDATE',row,'F','',raw,'PART_NUMBER','NAME_PRESENT')
+        if not n: add('E11_CANDIDATE',row,'E',raw,n,'PART_NAME','NUMBER_PRESENT')
+        for p in tokens:
+            bypn.setdefault(p,[]).append(row)
+            if p in parts:
+                item=parts[p]; keys={namekey(x) for x in item['names']}
+                if n and namekey(n) not in keys:
+                    code='E04' if len(keys)==1 and not item['uncertain'] else 'R01'
+                    add(code,row,'E',p,n,' / '.join(sorted(item['names'])),'EXACT_PART_NUMBER')
+            else: unmatched.append((row,p,n))
+    remaining=set(parts)-set(bypn)
+    proposals={}
+    for row,p,n in unmatched:
+        group=byname.get(namekey(n),set()) if n else set()
+        eligible=group & remaining
+        ranked=sorted(((SequenceMatcher(None,p,q,autojunk=False).ratio(),q) for q in eligible),key=lambda x:(-x[0],x[1]))
+        if len(group)==1 and len(eligible)==1: proposals[(row,p)]=(ranked[0][1], 'EXACT_NAME_ONLY')
+        elif ranked and ranked[0][0]>=0.70 and (len(ranked)==1 or ranked[0][0]-ranked[1][0]>=0.10):
+            proposals[(row,p)]=(ranked[0][1],'SAME_NAME_UNMATCHED_PN')
+    claims=Counter(q for q,b in proposals.values())
+    for row,p,n in unmatched:
+        group=byname.get(namekey(n),set()) if n else set()
+        proposal=proposals.get((row,p))
+        if proposal and claims[proposal[0]]==1:
+            add('E03_CANDIDATE',row,'F',p,p,proposal[0],proposal[1])
+        elif group:
+            add('R02',row,'F',p,p,' / '.join(sorted(group & remaining or group)),'SAME_NAME_IDENTITY_UNRESOLVED')
+        else:
+            add('E02_CANDIDATE',row,'F',p,p,'','INPUT_DWG_SCOPE_NOT_CERTIFIED')
+            ranked=sorted(((SequenceMatcher(None,p,q,autojunk=False).ratio(),q) for q in remaining if min(len(p),len(q))>=4),reverse=True)
+            if ranked and ranked[0][0]>=0.85:
+                add('R02',row,'F',p,p,ranked[0][1],'SIMILAR_PART_NUMBER_ONLY')
+    contexts=gbl_context(parts,rows,edges)
+    for p,rr in bypn.items():
+        if len(rr)<2: continue
+        entries=[(row,*contexts.get((row,p),(0,'','UNKNOWN'))) for row in rr]
+        block_counts=Counter(e[1] for e in entries)
+        child_parents=Counter(e[2] for e in entries if e[3]=='CHILD')
+        assembly_count=sum(e[3]=='ASSEMBLY' for e in entries)
+        for row,block,parent,role in entries:
+            if block_counts[block]>1 or (role=='CHILD' and child_parents[parent]>1) or (role=='ASSEMBLY' and assembly_count>1):
+                status='E07_CANDIDATE'; basis='REPEATED_IN_SAME_CONTEXT'
+            elif all(e[3]!='UNKNOWN' for e in entries) and assembly_count<=1:
+                status='NORMAL_REPEAT'; basis='CAD_EDGE_AND_DISTINCT_ROLES'
+            else:
+                status='R02'; basis='REPEAT_CONTEXT_UNRESOLVED'
+            repeat_review.append([p,row,block,parent,role,status,basis,'DIRECT_BOM' if (parent,p) in direct else 'HIERARCHY' if (parent,p) in edges else ''])
+            if status!='NORMAL_REPEAT':
+                add(status,row,'F',p,p,'',basis+':'+','.join(map(str,rr)))
+    return findings
+
+def lcn_detail(parts, rows):
+    findings=[]; bypn={}; byname={}; unmatched=[]
+    for p,item in parts.items():
+        for n in item['names']: byname.setdefault(namekey(n),set()).add(p)
+    def add(code,row,col,p,actual,expected,basis):
+        findings.append([code,row,col+str(row),p,actual,expected,basis])
+    for row,cells in sorted(rows.items()):
+        if row<28: continue
+        raw=identity(cells.get(13,('',False))[0]); n=identity(cells.get(6,('',False))[0])
+        tokens=pn_tokens(raw,parts)
+        if not tokens and not n: continue
+        if not tokens: add('E11_CANDIDATE',row,'M','',raw,'PART_NUMBER','NAME_PRESENT')
+        if not n: add('E11_CANDIDATE',row,'F',raw,n,'PART_NAME','NUMBER_PRESENT')
+        for p in tokens:
+            bypn.setdefault(p,[]).append(row)
+            if p in parts:
+                item=parts[p]; keys={namekey(x) for x in item['names']}
+                if n and namekey(n) not in keys:
+                    code='E04' if len(keys)==1 and not item['uncertain'] else 'R01'
+                    add(code,row,'F',p,n,' / '.join(sorted(item['names'])),'EXACT_PART_NUMBER')
+            else: unmatched.append((row,p,n))
+    remaining=set(parts)-set(bypn)
+    proposals={}
+    for row,p,n in unmatched:
+        group=byname.get(namekey(n),set()) if n else set()
+        eligible=group & remaining
+        ranked=sorted(((SequenceMatcher(None,p,q,autojunk=False).ratio(),q) for q in eligible),key=lambda x:(-x[0],x[1]))
+        if len(group)==1 and len(eligible)==1: proposals[(row,p)]=(ranked[0][1], 'EXACT_NAME_ONLY')
+        elif ranked and ranked[0][0]>=0.70 and (len(ranked)==1 or ranked[0][0]-ranked[1][0]>=0.10):
+            proposals[(row,p)]=(ranked[0][1],'SAME_NAME_UNMATCHED_PN')
+    claims=Counter(q for q,b in proposals.values())
+    for row,p,n in unmatched:
+        group=byname.get(namekey(n),set()) if n else set()
+        proposal=proposals.get((row,p))
+        if proposal and claims[proposal[0]]==1:
+            add('E03_CANDIDATE',row,'M',p,p,proposal[0],proposal[1])
+        elif group:
+            add('R02',row,'M',p,p,' / '.join(sorted(group & remaining or group)),'SAME_NAME_IDENTITY_UNRESOLVED')
+        else:
+            add('E02_CANDIDATE',row,'M',p,p,'','INPUT_DWG_SCOPE_NOT_CERTIFIED')
+            ranked=sorted(((SequenceMatcher(None,p,q,autojunk=False).ratio(),q) for q in remaining if min(len(p),len(q))>=4),reverse=True)
+            if ranked and ranked[0][0]>=0.85:
+                add('R02',row,'M',p,p,ranked[0][1],'SIMILAR_PART_NUMBER_ONLY')
+    return findings
+
+def gbl_value_preview(parts,rows,master,edges,entry,detail):
+    from decimal import Decimal, InvalidOperation
+    def number(v):
+        try:
+            d=Decimal(identity(v))
+            return d if d.is_finite() and d>=0 else None
+        except (InvalidOperation,ValueError): return None
+    def read(path):
+        if not path.is_file(): return []
+        with path.open(encoding='utf-8-sig',newline='') as f: return list(csv.DictReader(f))
+    titles=read(detail/'DRAWING_TITLE_RESULTS.csv')
+    owners={}
+    for t in titles:
+        i=identity(t.get('drawing_index')); p=identity(t.get('drawing_part_number'))
+        if i and p: owners.setdefault(i,set()).add(p)
+    verified={identity(t.get('drawing_index')):identity(t.get('drawing_part_number')) for t in titles if t.get('status')=='FOUND' and len(owners.get(identity(t.get('drawing_index')),set()))==1}
+    direct={}; seen=set()
+    for i,o in enumerate(read(detail/'DIRECT_BOM_OCCURRENCES.csv')):
+        parent=verified.get(identity(o.get('parent_drawing_index')))
+        p=identity(o.get('child_part_number'))
+        if not parent or not p: continue
+        key=(parent,p); oid=identity(o.get('occurrence_id')) or str(i)
+        if (key,oid) in seen: continue
+        seen.add((key,oid)); direct.setdefault(key,[]).append(identity(o.get('qpa')))
+    fallback={}; stack={}; seen=set()
+    for i,m in enumerate(master):
+        try: level=int(m.get('level',''))
+        except (ValueError,TypeError): stack.clear(); continue
+        for k in list(stack):
+            if k>=level: del stack[k]
+        p=identity(m.get('part_number')); parent=stack.get(level-1,'')
+        stack[level]=p if m.get('kind') in ('PART','DRAWING') else ''
+        if not parent or not p or m.get('kind')!='PART': continue
+        key=(parent,p); oid=identity(m.get('occurrence_id')) or str(i)
+        if (key,oid) in seen: continue
+        seen.add((key,oid)); fallback.setdefault(key,[]).append(identity(m.get('qpa')))
+    contexts=gbl_context(parts,rows,edges)
+    output=[]
+    for row,cells in sorted(rows.items()):
+        tokens=pn_tokens(cells.get(6,('',False))[0],parts)
+        raw=identity(cells.get(8,('',False))[0])
+        for p in tokens:
+            if p not in parts: continue
+            block,parent,role=contexts.get((row,p),(0,'','UNKNOWN'))
+            source='UNAVAILABLE'; expected=[]
+            if role=='ASSEMBLY': source='SELF_UNIT'; expected=['1']
+            elif role=='CHILD':
+                key=(parent,p)
+                if key in direct: source='DIRECT_BOM'; expected=direct[key]
+                elif key in fallback: source='HIERARCHY'; expected=fallback[key]
+            actual=number(raw); ref=number(expected[0]) if len(expected)==1 else None
+            # Confirmed GBL convention: one numeric H value applies to each F token.
+            # Do not guess positional mapping for unconfirmed multiline quantities.
+            if len(tokens)>1 and actual is not None:
+                source+='|SHARED_QTY_PER_PN'
+            if len(tokens)>1 and actual is None: status='R01_MULTI_PN_CELL'
+            elif len(expected)>1: status='R01_MULTIPLE_OCCURRENCES'
+            elif ref is None: status='R01_REFERENCE_UNAVAILABLE'
+            elif actual is None: status='R01_INPUT_BLANK_OR_NONNUMERIC'
+            elif actual==ref: status='MATCH'
+            else: status='E06'
+            output.append(['quantity',row,'H'+str(row),p,block,parent,role,raw,' / '.join(expected),status,source])
+    return output,{'quantity':['H']}
+
+def fmeca_detail(parts, rows, start=7, column=4, letter='D'):
+    names={}
+    for p,item in parts.items():
+        for n in item['names']:
+            if compact(n): names.setdefault(compact(n),{}).setdefault(p,set()).add(n)
+    findings=[]; audit=[]
+    for row,cells in sorted(rows.items()):
+        if row<start: continue
+        raw=identity(cells.get(column,('',False))[0])
+        if not raw: continue
+        value=compact(raw)
+        _,identifier=split_failure_identifier(value)
+        matches=failure_matches(raw,names)
+        candidate=failure_name_candidate(raw)
+        pn=set(p for k in matches for p in names[k])
+        expected=' / '.join(sorted({n for k in matches for ns in names[k].values() for n in ns}))
+        basis='EXACT_NAME' if value in matches else 'EXACT_BASE_NAME'
+        if matches:
+            status='C01' if len(pn)>1 or identifier else 'C03' if any(parts[p]['uncertain'] for p in pn) else 'NAME_MATCH_ONLY'
+            if identifier: basis+='|IDENTIFIER_UNVERIFIED'
+            if len(pn)>1: basis+='|MULTIPLE_PN_CANDIDATES'
+        else:
+            ranked=sorted(((score,k,reason) for k in names for score,reason in [similarity(k,candidate)] if score>=0.75),key=lambda x:(-x[0],x[1]))[:3]
+            pn={p for _,k,_ in ranked for p in names[k]}
+            expected=' / '.join(sorted({n for _,k,_ in ranked for ns in names[k].values() for n in ns}))
+            status='C02' if ranked else 'R02_UNMATCHED_FAILURE_TEXT'
+            basis=';'.join(reason+':'+str(round(score,3)) for score,k,reason in ranked) if ranked else 'NO_EXACT_NAME_IN_INPUT_DWG_SCOPE'
+        candidate_text=' / '.join(sorted(pn))
+        if status=='C01':
+            comment='도면 기준 품명은 일치합니다. '
+            if identifier:
+                comment+='식별자 '+identifier.upper()+'와 도면 품번 후보의 대응 관계를 확인 바랍니다: '+candidate_text
+            else:
+                comment+='동일 품명에 해당하는 실제 품번을 확인 바랍니다: '+candidate_text
+        elif status=='C02':
+            comment='도면 기준 유사 품명 '+expected+' 및 품번 '+candidate_text+'에 해당하는 품목인지 확인 바랍니다.'
+            if identifier:
+                basis+='|IDENTIFIER_UNVERIFIED'
+                comment+=' 식별자 '+identifier.upper()+'의 대응 관계도 확인 바랍니다.'
+            if len(pn)>1: basis+='|MULTIPLE_PN_CANDIDATES'
+        elif status=='C03':
+            comment='도면 기준 품명은 일치하나 CAD 기준 정보에 경고가 있습니다. 품번 '+candidate_text+' 및 추출 근거를 확인 바랍니다.'
+        elif status=='R02_UNMATCHED_FAILURE_TEXT':
+            comment='입력 도면 범위에서 대응 품명을 식별하지 못했습니다. 품명 및 도면 범위를 확인 바랍니다.'
+        else:
+            comment=''
+        if pn and any(parts[p]['uncertain'] for p in pn) and status!='C03':
+            basis+='|CAD_MASTER_UNCERTAIN'
+            comment+=' CAD 기준 정보 경고도 확인 바랍니다.'
+        record=[status,row,letter+str(row),raw,candidate,identifier.upper(),candidate_text,expected,basis,comment]
+        audit.append(record)
+        if status!='NAME_MATCH_ONLY': findings.append(record)
+    return findings,audit
+
+def cross_validate(parts, indexes, capture, fmeca_audit, ram_audit):
+    from itertools import combinations
+    findings=[]; pair_summary=[]
+    sheets=list(LAYOUT)
+    pn_sheets=sheets[:2]
+    failure_audits={'FMECA':fmeca_audit,'RAM Matrix':ram_audit}
+    def add(code,a,b,key,ar,br,av,bv,basis,comment):
+        findings.append([code,a,b,key,';'.join(map(str,sorted(set(ar)))),';'.join(map(str,sorted(set(br)))),av,bv,basis,comment])
+    def pn_names(t,p):
+        col=LAYOUT[t][2]
+        return {identity(capture[t][0][r].get(col,('',False))[0]) for r in indexes[t][0].get(p,[]) if identity(capture[t][0][r].get(col,('',False))[0])}
+    def failure_groups(t):
+        result={}
+        for row in failure_audits[t]:
+            # Compare exact normalized base names only; never promote fuzzy candidates.
+            if row[8].startswith(('EXACT_NAME','EXACT_BASE_NAME')):
+                key=compact(row[4])
+                # Exact whole-name matches may themselves end with a failure suffix.
+                if row[8].startswith('EXACT_NAME'): key=compact(row[3])
+                if key: result.setdefault(key,[]).append(row)
+        return result
+    groups={t:failure_groups(t) for t in failure_audits}
+    for a,b in combinations(sheets,2):
+        before=len(findings); compared=0
+        if indexes[a] is None or indexes[b] is None:
+            pair_summary.append([a,b,'UNAVAILABLE',0,0]); continue
+        if a in pn_sheets and b in pn_sheets:
+            ap,bp=indexes[a][0],indexes[b][0]
+            for p in sorted(set(ap)|set(bp)):
+                compared+=1
+                ar,br=ap.get(p,[]),bp.get(p,[])
+                av,bv=pn_names(a,p),pn_names(b,p)
+                if not ar or not br:
+                    add('X01',a,b,p,ar,br,' / '.join(sorted(av)),' / '.join(sorted(bv)),'PN_ONE_SIDE_ONLY','한쪽 산출물에서 품번을 찾지 못했습니다. 반영 범위를 확인 바랍니다.')
+                elif {compact(n) for n in av}!={compact(n) for n in bv}:
+                    add('X02',a,b,p,ar,br,' / '.join(sorted(av)),' / '.join(sorted(bv)),'SAME_PN_NAME_DIFFERENCE','동일 품번의 품명 표기를 확인 바랍니다.')
+        elif a in pn_sheets:
+            ap=indexes[a][0]; bg=groups[b]
+            # Group by name rather than claiming a failure row identifies a particular PN.
+            ag={}
+            for p in ap:
+                for n in pn_names(a,p):
+                    ag.setdefault(compact(n),set()).add(p)
+            for k in sorted(set(ag)|set(bg)):
+                compared+=1
+                ps=ag.get(k,set()); rr=bg.get(k,[])
+                ar=[r for p in ps for r in ap[p]]
+                if not ps or not rr:
+                    add('X03',a,b,k,ar,[r[1] for r in rr],' / '.join(sorted(ps)),' / '.join(sorted({r[3] for r in rr})),'BASE_NAME_ONE_SIDE_ONLY','품명 기준 반영 여부를 확인 바랍니다. 품번 동일성은 확정하지 않습니다.')
+        else:
+            ag,bg=groups[a],groups[b]
+            for k in sorted(set(ag)|set(bg)):
+                compared+=1
+                ar,br=ag.get(k,[]),bg.get(k,[])
+                ai={r[5] for r in ar if r[5]}; bi={r[5] for r in br if r[5]}
+                if not ar or not br:
+                    code='X03'; basis='BASE_NAME_ONE_SIDE_ONLY'; comment='양쪽 산출물의 품명 반영 여부를 확인 바랍니다.'
+                elif ai!=bi:
+                    code='X04'; basis='IDENTIFIER_SET_DIFFERENCE'; comment='식별자 표기 또는 반영 범위 차이를 확인 바랍니다. 동일 품번 여부는 미확정입니다.'
+                else: continue
+                add(code,a,b,k,[r[1] for r in ar],[r[1] for r in br],' / '.join(sorted({r[3] for r in ar})),' / '.join(sorted({r[3] for r in br})),basis,comment)
+        pair_summary.append([a,b,'REVIEW_REQUIRED' if len(findings)>before else 'NO_DIFFERENCE_IN_COMPARED_KEYS',compared,len(findings)-before])
+    return findings,pair_summary
+
+def coverage(base, detail):
+    with (detail/'BOM_HIERARCHY.csv').open(encoding='utf-8-sig',newline='') as f:
+        reader=csv.DictReader(f)
+        if not {'part_number','part_name','kind','warning'}.issubset(reader.fieldnames or []): raise RuntimeError('BOM_SCHEMA')
+        master=list(reader)
+    parts={}; unresolved=0
+    unidentified=[]
+    for row_number,row in enumerate(master,2):
+        p=identity(row['part_number']); n=identity(row['part_name'])
+        if not p:
+            unresolved+=1
+            unidentified.append([row_number,row.get('kind',''),row.get('part_name',''),row.get('warning',''),row.get('linked_dwg','')])
+            continue
+        item=parts.setdefault(p,{'names':set(),'uncertain':False})
+        if n: item['names'].add(n)
+        if row['warning'] or row['kind'] not in ('PART','DRAWING'): item['uncertain']=True
+    if not parts: raise RuntimeError('EMPTY_MASTER')
+    names=Counter(k for item in parts.values() for k in {namekey(n) for n in item['names']})
+    dictionary={compact(n) for item in parts.values() for n in item['names'] if compact(n)}
+    compact_counts=Counter(k for item in parts.values() for k in {compact(n) for n in item['names'] if compact(n)})
+    diagnostics={}
+    capture={}
+    sheets=workbook_com(base/'IPS_INPUT'/'IPR_PACKAGE.xlsx','IPR',lambda role,i:None,capture)
+    indexes={}; identifier_evidence=[]; header_review=[]; fmeca_excluded=[]; fmeca_selection=[]; ram_header_audit=[]; ram_selection_status='UNAVAILABLE'; fmeca_selection_status='UNAVAILABLE'; fmeca_blocks=[]; fmeca_pattern={'status':'UNAVAILABLE'}
+    for target,(start,pc,nc) in LAYOUT.items():
+        matches=[e for _,e in sheets if target in e['target_candidates']]
+        if len(matches)!=1 or matches[0]['status']=='READ_ERROR' or len(capture.get(target,[]))!=1:
+            indexes[target]=None; continue
+        clean,skipped=filtered_rows(capture[target][0],target)
+        if target=='FMECA':
+            clean,skipped,fmeca_excluded,fmeca_selection,fmeca_selection_status,fmeca_blocks,fmeca_pattern=fmeca_select_rows(capture[target][0],capture.get('_FMECA_STRUCTURE_PROBE',([],{}))[0])
+        if target=='RAM Matrix':
+            clean,skipped,ram_header_audit,ram_selection_status=ram_fmi_rows(capture[target][0])
+        capture[target][0]=clean
+        header_review.extend([target,r] for r in skipped)
+        pidx={}; nidx={}; failure_idx={}; text_rows=0; identifier_rows=0; last_name_row=None
+        for r,cells in capture[target][0].items():
+            if r<start and not (target=='RAM Matrix' and ram_selection_status=='FMI_HEADER_FOUND'): continue
+            p=identity(cells.get(pc,('',False))[0]) if pc else ''
+            n=identity(cells.get(nc,('',False))[0])
+            for token in pn_tokens(p,parts): pidx.setdefault(token,[]).append(r)
+            if n:
+                text_rows+=1; last_name_row=max(last_name_row or r,r)
+                nidx.setdefault(namekey(n),[]).append(r)
+                if not pc:
+                    matched=failure_matches(n,dictionary)
+                    for k in matched: failure_idx.setdefault(k,[]).append(r)
+                    stripped,identifier=split_failure_identifier(compact(n))
+                    if identifier and matched:
+                        identifier_rows+=1
+                        identifier_evidence.append([target,r,identifier,' / '.join(matched)])
+        indexes[target]=(pidx,nidx,failure_idx) if pidx or nidx else None
+        diagnostics[target]={'name_rows':text_rows,'unique_names':len(nidx),'failure_matched_names':len(failure_idx),'identifier_match_rows':identifier_rows,'last_name_row':last_name_row}
+    out=base/'IPS_RESULT'/'DETAIL_DATA'
+    matrix=[]; issues=[]; name_review=[]; stats={t:Counter() for t in LAYOUT}
+    for p,item in sorted(parts.items()):
+        keys={namekey(n) for n in item['names']}
+        record={'part_number':p,'part_name':' / '.join(sorted(item['names']))}
+        for target,(_,pc,nc) in LAYOUT.items():
+            idx=indexes[target]; evidence=[]
+            if idx is None: status='R01_SHEET_UNAVAILABLE'
+            else:
+                pidx,nidx,failure_idx=idx
+                evidence=sorted({r for k in keys for r in nidx.get(k,[])})
+                if pc and p in pidx:
+                    status='PRESENT_PN'; evidence=pidx[p]
+                elif item['uncertain'] or not keys or len(keys)>1: status='R01_MASTER_UNCERTAIN'
+                elif pc: status='R02_NAME_MATCH' if evidence else 'E01_CANDIDATE'
+                else:
+                    ckeys={compact(n) for n in item['names']}
+                    evidence=sorted(set(evidence)|{r for k in ckeys for r in failure_idx.get(k,[])})
+                    if evidence: status='R02_HOMONYM' if any(compact_counts[k]>1 for k in ckeys) else 'R02_FAILURE_TEXT_MATCH'
+                    else: status='E01_CANDIDATE_NAME_ONLY'
+            # Keep baseline coverage statuses unchanged; supplementary findings only.
+            if idx is not None:
+                if pc and status=='PRESENT_PN' and keys:
+                    for r in evidence:
+                        raw=capture[target][0][r].get(nc,('',False))[0]
+                        if namekey(raw) not in keys:
+                            code='E04' if raw and not item['uncertain'] and len(keys)==1 else 'R01'
+                            name_review.append([p,record['part_name'],target,r,raw,code,'EXACT_PART_NUMBER',''])
+                elif status.startswith('E01') and keys:
+                    candidates=[]
+                    for r,cells in capture[target][0].items():
+                        if r<LAYOUT[target][0]: continue
+                        raw=cells.get(nc,('',False))[0]
+                        if not raw: continue
+                        candidate=compact(raw) if pc else failure_name_candidate(raw)
+                        if candidate in dictionary: continue
+                        scores=[similarity(compact(k),candidate) for k in keys]
+                        score,reason=max(scores)
+                        if score>=0.75:
+                            candidates.append((score,r,raw,reason))
+                    for score,r,raw,reason in sorted(candidates,key=lambda x:(-x[0],x[1]))[:3]:
+                        name_review.append([p,record['part_name'],target,r,raw,'R02',reason,round(score,3)])
+            record[target]=status
+            record[target+'_rows']=';'.join(map(str,evidence))
+            stats[target][status]+=1
+            if status!='PRESENT_PN': issues.append([p,record['part_name'],target,status,record[target+'_rows']])
+        matrix.append(record)
+    def safe(v):
+        v=str(v)
+        return "'"+v if v.lstrip().startswith(('=','+','-','@')) or v.startswith(('\t','\r','\n')) else v
+    def write(name,headers,rows):
+        with (out/name).open('w',encoding='utf-8-sig',newline='') as f:
+            w=csv.writer(f); w.writerow(headers)
+            w.writerows([safe(v) for v in row] for row in rows)
+    headers=['part_number','part_name']+[x for t in LAYOUT for x in (t,t+'_rows')]
+    write('PART_COVERAGE_MATRIX.csv',headers,([r[h] for h in headers] for r in matrix))
+    write('MISSING_REVIEW.csv',['part_number','part_name','sheet','status','candidate_rows'],issues)
+    write('FAILURE_IDENTIFIER_REVIEW.csv',['sheet','row','identifier','name_candidate'],identifier_evidence)
+    fmeca_rows=capture.get('FMECA',[])
+    fmeca_available=indexes.get('FMECA') is not None and len(fmeca_rows)==1
+    fmeca_findings,fmeca_audit=fmeca_detail(parts,fmeca_rows[0]) if fmeca_available else ([],[])
+    fmeca_headers=['code','row','cell','input_value','parsed_name_candidate','identifier','cad_part_number_candidates','cad_name_candidates','basis','comment']
+    write('FMECA_DETAIL_REVIEW.csv',fmeca_headers,fmeca_findings)
+    write('FMECA_ROW_AUDIT.csv',fmeca_headers,fmeca_audit)
+    ram_rows=capture.get('RAM Matrix',[])
+    ram_available=indexes.get('RAM Matrix') is not None and len(ram_rows)==1
+    ram_findings,ram_audit=fmeca_detail(parts,ram_rows[0],1 if ram_selection_status=='FMI_HEADER_FOUND' else 8,7,'G') if ram_available else ([],[])
+    write('RAM_DETAIL_REVIEW.csv',fmeca_headers,ram_findings)
+    write('RAM_ROW_AUDIT.csv',fmeca_headers,ram_audit)
+    cross_findings,cross_pairs=cross_validate(parts,indexes,capture,fmeca_audit,ram_audit)
+    write('CROSS_VALIDATION_REVIEW.csv',['code','sheet_a','sheet_b','comparison_key','rows_a','rows_b','value_a','value_b','basis','comment'],cross_findings)
+    write('CROSS_VALIDATION_SUMMARY.csv',['sheet_a','sheet_b','status','compared_keys','review_count'],cross_pairs)
+    write('RAM_HEADER_REVIEW.csv',['row','cell','input_value','template_rows','decision','basis'],ram_header_audit)
+    ram_probe,ram_probe_summary=capture.get('_RAM_STRUCTURE_PROBE',([],{'status':'UNAVAILABLE'}))
+    write('RAM_HEADER_STRUCTURE.csv',['row','column','value2','display_text','kind','merged','merge_address','anchor_row','anchor_column','merge_height','merge_width','bold','background_color','alignment','row_height','bottom_border','fingerprint'],ram_probe)
+    (out/'RAM_HEADER_DIAGNOSTIC.json').write_text(json.dumps({'status':ram_probe_summary.get('status'),'selection_status':ram_selection_status,'property_errors':ram_probe_summary.get('property_errors',{}),'inspected_cells':len(ram_probe),'decisions':dict(Counter(r[4] for r in ram_header_audit))},ensure_ascii=False,indent=2),encoding='utf-8')
+    ram_entry=next((e for _,e in sheets if 'RAM Matrix' in e['target_candidates']),{})
+    (out/'RAM_SCHEMA.json').write_text(json.dumps({'status':ram_selection_status,'confirmed':{'name_column':'G','start_row':8},'header_candidates':ram_entry.get('header_candidates',[]),'available':ram_available},ensure_ascii=False,indent=2),encoding='utf-8')
+    write('FMECA_FMI_EXCLUDED.csv',['row','cell','input_value','basis','fmi_column','fmi_value'],fmeca_excluded)
+    write('FMECA_FMI_ROW_AUDIT.csv',['row','fmi_column','fmi_value','failure_text','decision','basis'],fmeca_selection)
+    probe,probe_summary=capture.get('_FMECA_STRUCTURE_PROBE',([],{'status':'UNAVAILABLE'}))
+    probe_headers=['row','column','value2','display_text','kind','merged','merge_address','anchor_row','anchor_column','merge_height','merge_width','bold','background_color','alignment','row_height','bottom_border','fingerprint']
+    write('HEADER_STRUCTURE.csv',probe_headers,probe)
+    write('FMI_CELL_DIAGNOSTIC.csv',probe_headers,[r for r in probe if r[1] in (3,4)])
+    (out/'HEADER_STYLE_PATTERN.json').write_text(json.dumps(probe_summary,ensure_ascii=False,indent=2),encoding='utf-8')
+    decisions={r[0]:r[4] for r in fmeca_selection}
+    summary_probe={k:v for k,v in probe_summary.items() if k!='style_groups'}
+    summary_probe['selection_status']=fmeca_selection_status
+    summary_probe['selection_counts']=dict(Counter(decisions.values()))
+    summary_probe['detail_counts']=dict(Counter(r[0] for r in fmeca_findings))
+    summary_probe['header_blocks']=len(fmeca_blocks)
+    (out/'HEADER_DIAGNOSTIC_SUMMARY.json').write_text(json.dumps(summary_probe,ensure_ascii=False,indent=2),encoding='utf-8')
+    write('HEADER_BLOCK_DETECTION.csv',['anchor_row','anchor_column','start_row','end_row','excluded_rows','basis'],fmeca_blocks)
+    (out/'HEADER_PATTERN.json').write_text(json.dumps(fmeca_pattern,ensure_ascii=False,indent=2),encoding='utf-8')
+    lcn_rows=capture.get('LCN Family Tree',[])
+    lcn_available=indexes.get('LCN Family Tree') is not None and len(lcn_rows)==1
+    lcn_findings=lcn_detail(parts,lcn_rows[0]) if lcn_available else []
+    write('LCN_DETAIL_REVIEW.csv',['code','row','cell','part_number','input_value','cad_value_or_candidate','basis'],lcn_findings)
+    lcn_entry=next((e for _,e in sheets if 'LCN Family Tree' in e['target_candidates']),{})
+    lcn_schema={'status':'REVIEW_REQUIRED' if lcn_available else 'UNAVAILABLE','confirmed':{'part_number':'M','part_name':'F','start_row':28},'header_candidates':lcn_entry.get('header_candidates',[]),'pending':['lcn_columns','hierarchy_encoding','parent','quantity']}
+    (out/'LCN_SCHEMA.json').write_text(json.dumps(lcn_schema,ensure_ascii=False,indent=2),encoding='utf-8')
+    gbl_rows=capture.get('GBL',[])
+    repeat_review=[]
+    direct,direct_status=direct_edges(detail,parts)
+    hierarchy=cad_edges(master)
+    gbl_findings=gbl_detail(parts,gbl_rows[0],hierarchy|direct,repeat_review,direct) if indexes.get('GBL') is not None and len(gbl_rows)==1 else []
+    write('REPEATED_HEADER_REVIEW.csv',['sheet','row'],header_review)
+    write('GBL_REPEAT_CONTEXT.csv',['part_number','row','block','parent_candidate','role','status','basis','edge_source'],repeat_review)
+    write('GBL_DETAIL_REVIEW.csv',['code','row','cell','part_number','input_value','cad_value_or_candidate','basis'],gbl_findings)
+    gbl_entry=next((e for _,e in sheets if 'GBL' in e['target_candidates']),{})
+    preview,preview_columns=gbl_value_preview(parts,gbl_rows[0],master,hierarchy|direct,gbl_entry,detail) if indexes.get('GBL') is not None and len(gbl_rows)==1 else ([],{})
+    write('GBL_VALUE_PREVIEW.csv',['field','row','cell','part_number','block','parent_candidate','role','input_value','cad_reference','status','basis'],preview)
+    write('GBL_QUANTITY_REVIEW.csv',['field','row','cell','part_number','block','parent_candidate','role','input_value','cad_reference','status','basis'],preview)
+    gbl_schema={'value_column_candidates':preview_columns,'status':'REVIEW_REQUIRED' if indexes.get('GBL') is not None else 'UNAVAILABLE','confirmed':{'part_number':'F','part_name':'E','quantity':'H','quantity_semantics':'QPA','self_unit':1,'start_row':4},'header_candidates':gbl_entry.get('header_candidates',[]),'pending':['lcn','parent','level','data_end']}
+    (out/'GBL_SCHEMA.json').write_text(json.dumps(gbl_schema,ensure_ascii=False,indent=2),encoding='utf-8')
+    write('NAME_MISMATCH_REVIEW.csv',['part_number','cad_name','sheet','row','input_name','code','basis','score'],name_review)
+    write('UNIDENTIFIED_MASTER.csv',['csv_row','kind','part_name','warning','linked_dwg'],unidentified)
+    write('COMMON_MISSING_REVIEW.csv',['part_number','part_name','missing_sheet_count','missing_sheets'],([r['part_number'],r['part_name'],sum(r[t].startswith('E01') for t in LAYOUT),' / '.join(t for t in LAYOUT if r[t].startswith('E01'))] for r in matrix if sum(r[t].startswith('E01') for t in LAYOUT)>=2))
+    summary={'version':VERSION,'cross_counts':dict(Counter(r[0] for r in cross_findings)),'ram_detail_counts':dict(Counter(r[0] for r in ram_findings)),'ram_row_counts':dict(Counter(r[0] for r in ram_audit)),'ram_detail_available':ram_available,'fmeca_detail_counts':dict(Counter(r[0] for r in fmeca_findings)),'fmeca_row_counts':dict(Counter(r[0] for r in fmeca_audit)),'fmeca_detail_available':fmeca_available,'fmeca_selection_status':fmeca_selection_status,'lcn_detail_counts':dict(Counter(r[0] for r in lcn_findings)),'lcn_schema_status':lcn_schema['status'],'gbl_value_preview_counts':dict(Counter(r[9] for r in preview)),'repeated_header_rows':dict(Counter(r[0] for r in header_review)),'cad_edge_diagnostics':{'direct_status':direct_status,'hierarchy_edges':len(hierarchy),'direct_edges':len(direct),'added_edges':len(direct-hierarchy)},'gbl_repeat_counts':dict(Counter(r[5] for r in repeat_review)),'gbl_detail_counts':dict(Counter(r[0] for r in gbl_findings)),'gbl_schema_status':gbl_schema['status'],'name_review_counts':dict(Counter(r[5] for r in name_review)),'unique_parts':len(parts),'unidentified_master_rows':unresolved,'excluded_parts':0,'name_diagnostics':diagnostics,'sheets':{t:dict(stats[t]) for t in LAYOUT},'unavailable_sheets':[t for t in LAYOUT if indexes[t] is None],'all_four_no_match_candidates':sum(all(r[t].startswith('E01') for t in LAYOUT) for r in matrix),'status':'REVIEW_REQUIRED'}
+    (out/'COVERAGE_SUMMARY.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2),encoding='utf-8')
+    return summary
+
+def create_review_copy(source, archive):
+    # Authorized Excel SaveCopyAs only. Never save or edit the source.
+    import pythoncom
+    import win32com.client
+    def digest(path):
+        h=hashlib.sha256()
+        with path.open('rb') as f:
+            for chunk in iter(lambda:f.read(1024*1024),b''): h.update(chunk)
+        return h.hexdigest()
+    destination=archive/'IPR_PACKAGE_REVIEW.xlsx'
+    report={'status':'NOT_CREATED','source_unchanged':None,'copy_reopened':False}
+    app=None; book=None; copy=None; before=None
+    pythoncom.CoInitialize()
+    try:
+        before=digest(source)
+        if destination.exists(): raise RuntimeError('COPY_DESTINATION_EXISTS')
+        app=win32com.client.DispatchEx('Excel.Application')
+        app.Visible=False; app.DisplayAlerts=False; app.EnableEvents=False; app.AutomationSecurity=3
+        book=app.Workbooks.Open(str(source.resolve()),UpdateLinks=0,ReadOnly=True,IgnoreReadOnlyRecommended=True,AddToMru=False)
+        if not book.ReadOnly: raise RuntimeError('SOURCE_NOT_READ_ONLY')
+        def schema(w):
+            return [(str(w.Sheets(i).Name),int(w.Sheets(i).Type),int(w.Sheets(i).Visible)) for i in range(1,w.Sheets.Count+1)]
+        expected=schema(book)
+        book.SaveCopyAs(str(destination.resolve()))
+        book.Close(SaveChanges=False); book=None
+        if not destination.is_file(): raise RuntimeError('COPY_NOT_FOUND')
+        copy=app.Workbooks.Open(str(destination.resolve()),UpdateLinks=0,ReadOnly=True,IgnoreReadOnlyRecommended=True,AddToMru=False)
+        report['copy_reopened']=True
+        report['sheet_count']=len(expected)
+        report['sheet_structure_match']=schema(copy)==expected
+        if not report['sheet_structure_match']: raise RuntimeError('COPY_SHEET_STRUCTURE_MISMATCH')
+        report['status']='COPY_CREATED'
+    except Exception as e:
+        report['status']='COPY_REVIEW_REQUIRED'
+        report['error_type']=type(e).__name__
+        if isinstance(e,RuntimeError): report['reason']=str(e)
+    finally:
+        for w in (copy,book):
+            if w is not None:
+                try: w.Close(SaveChanges=False)
+                except Exception: report['status']='COPY_REVIEW_REQUIRED'
+        if app is not None:
+            try: app.Quit()
+            except Exception: report['status']='COPY_REVIEW_REQUIRED'
+        pythoncom.CoUninitialize()
+        try: report['source_unchanged']=before is not None and digest(source)==before
+        except Exception: report['source_unchanged']=None
+        if report['source_unchanged'] is not True: report['status']='COPY_REVIEW_REQUIRED'
+        report['copy_exists']=destination.is_file()
+        (archive/'IPR_COPY_REPORT.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+    return report
+
+def annotate_review_copy(archive):
+    import pythoncom
+    import win32com.client
+    import re
+    from collections import defaultdict
+    source=archive/'IPR_PACKAGE_REVIEW.xlsx'
+    diagnostics=archive/'IPS_DIAGNOSTICS'
+    plan=defaultdict(list)
+    red_codes={'E04','E06','E03_CANDIDATE'}
+    def read(name):
+        with (diagnostics/name).open(encoding='utf-8-sig',newline='') as f:
+            return list(csv.DictReader(f))
+    def add(sheet,row,code,message):
+        cell=row.get('cell','').upper()
+        if not re.fullmatch(r'[A-Z]{1,3}[1-9][0-9]*',cell): raise RuntimeError('INVALID_REVIEW_CELL')
+        plan[(sheet,cell)].append((code,message))
+    def candidate_field(label,value):
+        values=[v.strip() for v in value.split(' / ') if v.strip()]
+        if len(values)>1: return label+' :\n  '+'\n  '.join(values)
+        return label+' : '+(value or '확인 불가')
+    def pn_field(value):
+        values=[v.strip() for v in value.split(' / ') if v.strip()]
+        if len(values)>3:
+            return '도면 품번 후보 : 총 '+str(len(values))+'개\n  '+'\n  '.join(values[:3])+'\n  외 '+str(len(values)-3)+'개 (세부사항 참조)'
+        return candidate_field('도면 품번 후보',value)
+    def detail_message(row):
+        code=row['code']; actual=row.get('input_value','') or '(공란)'
+        ref=row.get('cad_value_or_candidate','') or row.get('cad_name_candidates','')
+        pn=row.get('cad_part_number_candidates',''); identifier=row.get('identifier','')
+        if code=='C03': return ''
+        if code=='C01':
+            lines=[candidate_field('도면 기준',ref or '품명 일치'),'입력 값 : '+actual]
+            if pn: lines.append(pn_field(pn))
+            if identifier: lines.append('입력 식별자 : '+identifier)
+            lines.append('검토 사항 : '+('식별자와 품번 대응 확인' if identifier else '실제 품번 확인'))
+            return '\n'.join(lines)
+        if code=='C02':
+            lines=[candidate_field('도면 기준',ref),'입력 값 : '+actual]
+            if pn: lines.append(pn_field(pn))
+            if identifier: lines.append('입력 식별자 : '+identifier)
+            lines.append('검토 사항 : 유사 품명 및 품목 확인')
+            return '\n'.join(lines)
+        if code=='E11_CANDIDATE':
+            return '도면 기준 : '+('품번 입력 필요' if ref=='PART_NUMBER' else '품명 입력 필요')+'\n입력 값 : '+actual
+        if code=='E02_CANDIDATE' or code=='R02_UNMATCHED_FAILURE_TEXT':
+            label='도면 품번 미확인' if code=='E02_CANDIDATE' else '도면 품명 미확인'
+            return '도면 기준 : 입력 도면 범위 내 확인 불가\n입력 값 : '+actual+'\n검토 사항 : '+label+' / 도면 범위 확인'
+        return candidate_field('도면 기준',ref)+'\n입력 값 : '+actual+('\n검토 사항 : 품번 확인 필요' if code=='E03_CANDIDATE' else '')
+    def quantity_message(row):
+        code=row['status']; actual=row.get('input_value','') or '(공란)'; ref=row.get('cad_reference','')
+        msg=candidate_field('도면 기준',ref)+'\n입력 값 : '+actual
+        reasons={'R01_REFERENCE_UNAVAILABLE':'수량 및 단위 확인','R01_MULTI_PN_CELL':'품번별 수량 대응 확인','R01_MULTIPLE_OCCURRENCES':'복수 수량 기록 확인','R01_INPUT_BLANK_OR_NONNUMERIC':'수량 입력 형식 확인'}
+        if code.startswith('R01'): msg+='\n검토 사항 : '+reasons.get(code,'수량 확인')
+        return msg
+    quantity_counts=Counter()
+    for sheet,name in [('GBL','GBL_DETAIL_REVIEW.csv'),('LCN Family Tree','LCN_DETAIL_REVIEW.csv'),('FMECA','FMECA_DETAIL_REVIEW.csv'),('RAM Matrix','RAM_DETAIL_REVIEW.csv')]:
+        for row in read(name):
+            code=row['code']
+            if not code.startswith(('E','R','C')): continue
+            msg=detail_message(row)
+            if not msg: continue
+            add(sheet,row,code,msg)
+    for row in read('GBL_QUANTITY_REVIEW.csv'):
+        code=row['status']; quantity_counts[code]+=1
+        if not code.startswith(('E','R')): continue
+        add('GBL',row,'QTY_'+code if code.startswith('R01') else code,quantity_message(row))
+    report={'status':'ANNOTATION_REVIEW_REQUIRED','planned_cells':len(plan),'written_cells':0,'red_cells':0,'verified_cells':0,'errors':[],'quantity_counts':dict(quantity_counts),'quantity_red_cells':0,'quantity_verified_red_cells':0,'note_size_warnings':0,'pn_red_cells':0,'pn_verified_red_cells':0}
+    app=None; book=None
+    expected={}; note_positions={}
+    report.update(note_layout_planned=0,note_layout_verified=0,note_layout_warnings=0,note_layout_errors=[])
+    pythoncom.CoInitialize()
+    try:
+        app=win32com.client.DispatchEx('Excel.Application')
+        app.Visible=False; app.DisplayAlerts=False; app.EnableEvents=False; app.AutomationSecurity=3
+        book=app.Workbooks.Open(str(source.resolve()),UpdateLinks=0,ReadOnly=False,AddToMru=False)
+        if book.ReadOnly: raise RuntimeError('REVIEW_COPY_READ_ONLY')
+        # Merge notes targeting the same physical cell; preserve existing notes.
+        physical=defaultdict(list)
+        for (sheet,address),items in plan.items():
+            ws=book.Worksheets(sheet); cell=ws.Range(address)
+            if cell.MergeCells: cell=cell.MergeArea.Cells(1,1)
+            physical[(sheet,str(cell.Address).replace(chr(36),''))].extend(items)
+        report['planned_cells']=len(physical)
+        for (sheet,address),items in sorted(physical.items()):
+            cell=book.Worksheets(sheet).Range(address)
+            note=cell.Comment
+            old=str(note.Text()) if note is not None else ''
+            messages=list(dict.fromkeys(msg for code,msg in items))
+            combined=(old+'\n\n' if old else '')+'\n'.join(messages)
+            if len(combined)>30000: raise RuntimeError('NOTE_TOO_LONG')
+            if note is None: cell.AddComment(combined)
+            else: note.Text(combined)
+            # Fit note width to text, then wrap long notes at a bounded width.
+            try:
+                shape=cell.Comment.Shape
+                tf=shape.TextFrame
+                tf.Characters().Font.Size=9
+                tf.AutoSize=True
+                natural=float(shape.Width)
+                width=max(145.0,min(390.0,natural+8.0))
+                tf.AutoSize=False
+                shape.Width=width
+                import unicodedata, math
+                units=lambda line: sum(2 if unicodedata.east_asian_width(ch) in ('W','F') else 1 for ch in line)
+                capacity=max(12,int((width-20)/6.5))
+                lines=sum(max(1,math.ceil(units(line)/capacity)) for line in combined.splitlines())
+                # Prefer measured wrapped text height; retain a conservative fallback.
+                compact_height=max(24.0,lines*12.0+8.0)
+                try:
+                    frame2=shape.TextFrame2
+                    frame2.WordWrap=-1
+                    frame2.MarginTop=3.0; frame2.MarginBottom=3.0
+                    frame2.MarginLeft=5.0; frame2.MarginRight=5.0
+                    shape.Height=max(float(shape.Height),compact_height)
+                    measured=float(frame2.TextRange.BoundHeight)
+                    if measured<=0: raise ValueError('INVALID_TEXT_HEIGHT')
+                    shape.Height=max(24.0,measured+8.0)
+                    # Recheck after resizing to avoid clipping wrapped text.
+                    measured_after=float(frame2.TextRange.BoundHeight)
+                    if measured_after>float(shape.Height)-6.0:
+                        shape.Height=measured_after+8.0
+                    report['note_height_measured']=report.get('note_height_measured',0)+1
+                except Exception:
+                    shape.Height=compact_height
+                    report['note_height_fallback']=report.get('note_height_fallback',0)+1
+            except Exception: report['note_size_warnings']+=1
+            qty_red=sheet=='GBL' and any(code=='E06' or code.startswith('QTY_') for code,msg in items)
+            pn_column=(sheet=='GBL' and address.startswith('F') and address[1:].isdigit()) or (sheet=='LCN Family Tree' and address.startswith('M') and address[1:].isdigit())
+            pn_review=pn_column and any(code in ('E03_CANDIDATE','E02_CANDIDATE','R02') for code,msg in items)
+            red=qty_red or pn_review or any(code in red_codes for code,msg in items)
+            if red:
+                if cell.MergeCells: cell.MergeArea.Font.Color=255
+                else: cell.Font.Color=255
+            report['quantity_red_cells']+=int(qty_red)
+            pn_red=pn_review or any(code=='E03_CANDIDATE' for code,msg in items)
+            report['pn_red_cells']+=int(pn_red)
+            expected[(sheet,address)]=(combined,red,qty_red,pn_red)
+            report['written_cells']+=1
+            report['red_cells']+=int(red)
+        # Align generated notes to a common right-hand lane per worksheet.
+        # Do not move unrelated pre-existing notes or change the sheet grid.
+        by_sheet=defaultdict(list)
+        for sheet,address in expected:
+            by_sheet[sheet].append(address)
+        report['note_layout_planned']=len(expected)
+        for sheet,addresses in by_sheet.items():
+            try:
+                ws=book.Worksheets(sheet)
+                used=ws.UsedRange
+                # Find the last populated column rather than relying on formatting-only UsedRange.
+                last=ws.Cells.Find(What='*',After=ws.Cells(1,1),LookIn=-4123,LookAt=2,SearchOrder=2,SearchDirection=2,MatchCase=False,SearchFormat=False)
+                right_col=int(last.Column) if last is not None else int(used.Column)+int(used.Columns.Count)-1
+                right_col=max(right_col,max(int(ws.Range(a).Column) for a in addresses))
+                edge=ws.Cells(1,right_col)
+                left=float(edge.Left)+float(edge.Width)+18.0
+                # Include merged anchor extents in the right boundary.
+                for address in addresses:
+                    cell=ws.Range(address)
+                    area=cell.MergeArea if cell.MergeCells else cell
+                    left=max(left,float(area.Left)+float(area.Width)+18.0)
+                anchor_right=max(float(ws.Range(a).Left)+float(ws.Range(a).Width) for a in addresses)
+                left=min(left,anchor_right+110.0)
+                ordered=sorted(addresses,key=lambda a:(int(ws.Range(a).Row),int(ws.Range(a).Column)))
+                lane_width=max(float(ws.Range(a).Comment.Shape.Width) for a in ordered)+8.0
+                lanes=[]; segments=[]; rectangles=[]
+                def crosses(a,b,c,d):
+                    def side(p,q,r): return (q[0]-p[0])*(r[1]-p[1])-(q[1]-p[1])*(r[0]-p[0])
+                    return side(a,b,c)*side(a,b,d)<0 and side(c,d,a)*side(c,d,b)<0
+                for address in ordered:
+                    cell=ws.Range(address); shape=cell.Comment.Shape
+                    anchor=float(cell.Top); height=float(shape.Height); width=float(shape.Width)
+                    start=(float(cell.Left)+float(cell.Width),anchor+float(cell.Height)/2.0)
+                    options=[]
+                    limited=sheet in ('GBL','LCN Family Tree')
+                    for i in range(min(len(lanes)+1,2) if limited else len(lanes)+1):
+                        bottom=lanes[i] if i<len(lanes) else -8.0
+                        top=max(anchor,bottom+8.0)
+                        if top>anchor+40.0: continue
+                        x=left+i*lane_width
+                        finish=(x,top+min(12.0,height/2.0))
+                        crossings=sum(crosses(start,finish,p,q) for p,q in segments)
+                        for rx,ry,rw,rh in rectangles:
+                            corners=[(rx,ry),(rx+rw,ry),(rx+rw,ry+rh),(rx,ry+rh)]
+                            crossings+=2*int(any(crosses(start,finish,corners[k],corners[(k+1)%4]) for k in range(4)))
+                        options.append((crossings,i,top,x,finish))
+                    if not options:
+                        for i,bottom in enumerate(lanes):
+                            top=max(anchor,bottom+8.0); x=left+i*lane_width
+                            options.append((0,i,top,x,(x,top+min(12.0,height/2.0))))
+                        _,i,top,x,finish=min(options,key=lambda v:(v[2],v[1]))
+                    else:
+                        _,i,top,x,finish=min(options,key=(lambda v:(v[1],v[0],v[2])) if limited else (lambda v:(v[0],v[1],v[2])))
+                    if i==len(lanes): lanes.append(-8.0)
+                    segments.append((start,finish)); rectangles.append((x,top,width,height))
+                    shape.Placement=3; shape.Left=x; shape.Top=top
+                    actual_left=float(shape.Left); actual_top=float(shape.Top)
+                    if abs(actual_left-x)>2.0 or abs(actual_top-top)>2.0 or height<=0:
+                        raise RuntimeError('NOTE_LAYOUT_POSITION_MISMATCH')
+                    note_positions[(sheet,address)]=(actual_left,actual_top,height,width)
+                    lanes[i]=actual_top+height
+                report.setdefault('note_layout_lanes',{})[sheet]=len(lanes)
+            except Exception as e:
+                report['note_layout_errors'].append({'sheet':sheet,'error':type(e).__name__})
+        book.Save()
+        book.Close(SaveChanges=False); book=None
+        book=app.Workbooks.Open(str(source.resolve()),UpdateLinks=0,ReadOnly=True,AddToMru=False)
+        for (sheet,address),(combined,red,qty_red,pn_red) in expected.items():
+            cell=book.Worksheets(sheet).Range(address)
+            note=cell.Comment
+            if note is None or str(note.Text())!=combined or (red and int(cell.Font.Color)!=255):
+                raise RuntimeError('ANNOTATION_REOPEN_MISMATCH')
+            report['verified_cells']+=1
+            report['quantity_verified_red_cells']+=int(qty_red)
+            report['pn_verified_red_cells']+=int(pn_red)
+        # Verify saved geometry, including spacing, without blocking core review output.
+        saved_rects=defaultdict(list)
+        for (sheet,address),(left,top,height,width) in note_positions.items():
+            try:
+                shape=book.Worksheets(sheet).Range(address).Comment.Shape
+                x,y,h,w=float(shape.Left),float(shape.Top),float(shape.Height),float(shape.Width)
+                if abs(x-left)>2.0 or abs(y-top)>2.0 or abs(h-height)>2.0 or abs(w-width)>2.0:
+                    raise RuntimeError('NOTE_LAYOUT_REOPEN_MISMATCH')
+                if any(x<px+pw+4 and px<x+w+4 and y<py+ph+4 and py<y+h+4 for px,py,pw,ph in saved_rects[sheet]):
+                    raise RuntimeError('NOTE_LAYOUT_OVERLAP')
+                saved_rects[sheet].append((x,y,w,h))
+                report['note_layout_verified']+=1
+            except Exception as e:
+                report['note_layout_errors'].append({'sheet':sheet,'cell':address,'error':type(e).__name__})
+        report['note_layout_warnings']=report['note_layout_planned']-report['note_layout_verified']
+        # Zero review findings are valid; continue to the summary.
+        if report['verified_cells']!=report['planned_cells']: raise RuntimeError('ANNOTATION_COUNT_MISMATCH')
+        manifest=[{'sheet':sheet,'cell':address,'text':values[0]} for (sheet,address),values in sorted(expected.items())]
+        (diagnostics/'VERIFIED_NOTE_MANIFEST.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
+        report['status']='ANNOTATION_COMPLETE'
+    except Exception as e:
+        report['errors'].append(type(e).__name__)
+        if isinstance(e,RuntimeError): report['errors'].append(str(e))
+    finally:
+        if book is not None:
+            try: book.Close(SaveChanges=False)
+            except Exception: report['status']='ANNOTATION_REVIEW_REQUIRED'
+        if app is not None:
+            try: app.Quit()
+            except Exception: report['status']='ANNOTATION_REVIEW_REQUIRED'
+        pythoncom.CoUninitialize()
+        (archive/'IPR_ANNOTATION_REPORT.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+    return report
+
+def create_review_center(archive):
+    import pythoncom
+    import win32com.client
+    from collections import Counter
+    path=archive/'IPR_PACKAGE_REVIEW.xlsx'
+    report={'status':'CENTER_REVIEW_REQUIRED','parts':0,'missing_candidates':0,'verified_rows':0,'errors':[],'stage':'READ_MATRIX','warnings':[]}
+    app=None; book=None
+    def rgb(r,g,b): return r+256*g+65536*b
+    pythoncom.CoInitialize()
+    try:
+        with (archive/'IPS_DIAGNOSTICS'/'PART_COVERAGE_MATRIX.csv').open(encoding='utf-8-sig',newline='') as f:
+            records=list(csv.DictReader(f))
+        targets=list(LAYOUT)
+        if not records: raise RuntimeError('EMPTY_COVERAGE_MATRIX')
+        labels={'PRESENT_PN':'품번 일치','R02_NAME_MATCH':'품번 확인 필요','R02_HOMONYM':'동일 품명·복수 품번','R02_FAILURE_TEXT_MATCH':'품명 일치·품번 미확정','R01_MASTER_UNCERTAIN':'확인 필요','R01_SHEET_UNAVAILABLE':'검증 불가'}
+        cols={'GBL':'E','LCN Family Tree':'F','FMECA':'D','RAM Matrix':'G'}
+        from collections import defaultdict
+        issues=defaultdict(list)
+        for target,filename in [('GBL','GBL_DETAIL_REVIEW.csv'),('LCN Family Tree','LCN_DETAIL_REVIEW.csv'),('GBL','GBL_QUANTITY_REVIEW.csv')]:
+            with (archive/'IPS_DIAGNOSTICS'/filename).open(encoding='utf-8-sig',newline='') as f:
+                for item in csv.DictReader(f):
+                    code=item.get('code',item.get('status',''))
+                    if not code.startswith(('E','R')): continue
+                    row=int(item['row']); address=item['cell']
+                    kind=('수량 불일치' if code=='E06' else '수량 확인 필요') if filename=='GBL_QUANTITY_REVIEW.csv' else ('품명 불일치' if code=='E04' else '품번 확인 필요' if address.startswith('F' if target=='GBL' else 'M') else '품명 확인 필요')
+                    issues[(target,row)].append((address,kind))
+        counts=Counter(); location_counts=Counter(); data=[]; statuses=[]; matches=[]; center_links=[]; expected_links=[]
+        for i,record in enumerate(records,1):
+            line=[str(i),record['part_number'],record['part_name']]
+            states=[]
+            for t in targets:
+                status=record[t]; states.append(status)
+                rr=sorted({int(v) for v in record[t+'_rows'].split(';') if v.isdigit() and int(v)>0})
+                missing=status.startswith('E01')
+                counts[t]+=int(missing)
+                label='누락 후보' if missing else '확인 필요'
+                if status=='R01_MASTER_UNCERTAIN' and not rr:
+                    label='반영 위치 확인'; location_counts[t]+=1
+                elif status=='R01_SHEET_UNAVAILABLE': label='검증 불가'
+                elif status=='PRESENT_PN':
+                    found=[kind for n in rr for address,kind in issues.get((t,n),[]) if not kind.startswith('수량')]
+                    label='품번 일치 / 품명 불일치' if '품명 불일치' in found else '품번 일치 / 품명 확인' if found else '품번 일치'
+                elif status in ('R02_NAME_MATCH','R02_HOMONYM'):
+                    label='품명 일치 / 품번 확인' if t in ('GBL','LCN Family Tree') else '품명 일치'
+                elif status=='R02_FAILURE_TEXT_MATCH': label='품명 일치'
+                line.append(label)
+            line.append(str(sum(x.startswith('E01') for x in states)))
+            data.append(tuple(line)); statuses.append(states)
+        # Keep full matrix for diagnostics and note associations, but show missing only.
+        all_records=records
+        missing_indices=[i for i,states in enumerate(statuses) if any(v.startswith('E01') for v in states)]
+        data=[tuple([str(j),records[i]['part_number'],records[i]['part_name']]+['누락' if v.startswith('E01') else '' for v in statuses[i]]+['']) for j,i in enumerate(missing_indices,1)]
+        coverage_pending=[tuple('X' if v.startswith('E01') else '' for v in statuses[i]) for i in missing_indices]
+        missing_center_rows={records[i]['part_number']:j+6 for j,i in enumerate(missing_indices,1)}
+        full_statuses=statuses
+        statuses=[statuses[i] for i in missing_indices]
+        report['cad_parts']=len(records)
+        report['coverage_pending']=sum(v=='X' for row in coverage_pending for v in row)
+        report['parts']=len(data); report['missing_by_sheet']=dict(counts); report['missing_candidates']=sum(counts.values()); report['location_review_by_sheet']=dict(location_counts); report['location_review_count']=sum(location_counts.values())
+        app=win32com.client.DispatchEx('Excel.Application')
+        app.Visible=False; app.DisplayAlerts=False; app.EnableEvents=False; app.AutomationSecurity=3
+        book=app.Workbooks.Open(str(path.resolve()),UpdateLinks=0,ReadOnly=False,AddToMru=False)
+        if book.ReadOnly: raise RuntimeError('REVIEW_COPY_READ_ONLY')
+        original=[str(book.Sheets(i).Name) for i in range(1,book.Sheets.Count+1)]
+        if '종합검토' in original or '세부사항' in original: raise RuntimeError('CENTER_NAME_EXISTS')
+        report['stage']='CREATE_CENTER'
+        ws=book.Worksheets.Add(book.Sheets(1)); ws.Name='종합검토'
+        ws.Range('A1:H1').Merge(); ws.Range('A1').Value2='종합검토 | 산출물 통합 검토'
+        ws.Range('A1:H1').Interior.Color=rgb(24,76,63); ws.Range('A1:H1').Font.Color=rgb(255,255,255)
+        ws.Range('A1:H1').Font.Bold=True; ws.Range('A1:H1').Font.Size=16; ws.Rows(1).RowHeight=34
+        ws.Range('A2:H2').Merge()
+        ws.Range('A3:H3').Merge()
+        ws.Range('A4:H4').Merge()
+        ws.Range('A5:H5').Merge(); ws.Range('A5').Value2='검토 방법 : 누락 품목의 실제 반영 여부 확인 및 조치 후 비고에 기록. 공란은 반영 확정 아님.'
+        ws.Range('A5:H5').Interior.Color=rgb(232,240,246); ws.Range('A5:H5').Font.Color=rgb(40,65,85); ws.Range('A5:H5').Font.Bold=True; ws.Rows(5).RowHeight=22
+        ws.Range('A6:H6').Value2=(('순번','CAD 품번','CAD 품명','GBL','LCN Family Tree','FMECA','RAM Matrix','비고'),)
+        end=6+max(1,len(data))
+        body=ws.Range('A7:H'+str(end)); body.NumberFormat='@'
+        if data: body.Value2=tuple(data)
+        ws.Range('A6:H'+str(end)).Font.Size=10
+        ws.Range('A6:H6').Interior.Color=rgb(36,91,108); ws.Range('A6:H6').Font.Color=rgb(255,255,255); ws.Range('A6:H6').Font.Bold=True
+        for i,w in enumerate((8,24,36,19,22,19,22,48),1): ws.Columns(i).ColumnWidth=w
+        body.WrapText=True; body.VerticalAlignment=-4160
+        for i,states in enumerate(statuses,7):
+            if i%2==0: ws.Range('A'+str(i)+':H'+str(i)).Interior.Color=rgb(244,247,249)
+            for j,status in enumerate(states,4):
+                cell=ws.Cells(i,j)
+                if status.startswith('E01'):
+                    cell.Font.Color=rgb(180,25,25); cell.Interior.Color=rgb(255,235,233)
+                elif data[i-7][j-1]=='반영 위치 확인': cell.Font.Color=rgb(128,128,128)
+                elif status=='PRESENT_PN': cell.Font.Color=rgb(35,35,35) if data[i-7][j-1]=='품번 일치' else rgb(180,25,25)
+                else: cell.Font.Color=rgb(125,85,20)
+        report['stage']='CREATE_DETAIL'
+        detail=book.Worksheets.Add(pythoncom.Missing,ws); detail.Name='세부사항'
+        detail.Range('A1:H1').Merge(); detail.Range('A1').Value2='세부사항 | 메모 기반 검토 목록'
+        detail.Range('A1:H1').Interior.Color=rgb(24,76,63); detail.Range('A1:H1').Font.Color=rgb(255,255,255); detail.Range('A1:H1').Font.Bold=True
+        detail.Range('A2:H2').Merge(); detail.Range('A2').Value2='왼쪽 + 버튼으로 그룹을 펼쳐 모든 식별자를 확인하세요. 그룹 전체 확인 후 O로 표시합니다.'
+        detail.Range('A3:I3').Merge(); detail.Range('A3').Value2='검토 후 이전 위치 복귀 : Alt + ←'
+        detail.Range('A3:I3').Interior.Color=rgb(232,240,246); detail.Range('A3:I3').Font.Color=rgb(40,65,85); detail.Range('A3:I3').Font.Bold=True; detail.Rows(3).RowHeight=24
+        detail.Range('A6:J6').Value2=(('CAD 품번','CAD 품명','산출물','검토 상태','셀 주소','실제 입력값','바로가기','자동검증 메모','검토완료(O/X)','비고'),)
+        detail.Range('A6:J6').Interior.Color=rgb(36,91,108); detail.Range('A6:J6').Font.Color=rgb(255,255,255); detail.Range('A6:J6').Font.Bold=True
+        def link(sheet,cell,target,address,label):
+            sub="'"+target.replace("'","''")+"'!"+address
+            sheet.Hyperlinks.Add(Anchor=cell,Address='',SubAddress=sub,TextToDisplay=label)
+            expected_links.append((sheet.Name,str(cell.Address),sub))
+        # One worklist row per physical source cell, including unmapped findings.
+        from collections import defaultdict
+        diagnostics=archive/'IPS_DIAGNOSTICS'
+        entries={}; evidence=[]; source_row_keys=defaultdict(set)
+        manifest=json.loads((diagnostics/'VERIFIED_NOTE_MANIFEST.json').read_text(encoding='utf-8'))
+        note_keys={(m['sheet'],m['cell']) for m in manifest}
+        for m in manifest:
+            note=book.Worksheets(m['sheet']).Range(m['cell']).Comment
+            if note is None or str(note.Text())!=m['text']: raise RuntimeError('NOTE_MANIFEST_MISMATCH')
+            entries[(m['sheet'],m['cell'])]={'reasons':set(),'pns':set(),'names':set(),'centers':set(),'codes':set()}
+        internal_evidence=[]
+        def canonical(t,address):
+            cell=book.Worksheets(t).Range(address)
+            if cell.MergeCells: cell=cell.MergeArea.Cells(1,1)
+            return str(cell.Address).replace(chr(36),'')
+        for t,filename in [('GBL','GBL_DETAIL_REVIEW.csv'),('LCN Family Tree','LCN_DETAIL_REVIEW.csv'),('FMECA','FMECA_DETAIL_REVIEW.csv'),('RAM Matrix','RAM_DETAIL_REVIEW.csv'),('GBL','GBL_QUANTITY_REVIEW.csv')]:
+            with (diagnostics/filename).open(encoding='utf-8-sig',newline='') as f:
+                for item in csv.DictReader(f):
+                    code=item.get('code',item.get('status',''))
+                    if not code.startswith(('E','R','C')): continue
+                    address=canonical(t,item['cell'])
+                    if code=='C03':
+                        internal_evidence.append((t,filename,dict(item),address))
+                        continue
+                    e=entries.setdefault((t,address),{'reasons':set(),'pns':set(),'names':set(),'centers':set(),'codes':set()})
+                    evidence.append((t,filename,dict(item),address))
+                    source_row_keys[(t,int(item['row']))].add((t,address))
+                    e['codes'].add(code)
+                    e['reasons'].add(code+' | '+item.get('basis',''))
+                    e['pns'].update(v.strip() for v in item.get('cad_part_number_candidates','').split(' / ') if v.strip())
+                    if item.get('parsed_name_candidate'): e['names'].add(item['parsed_name_candidate'])
+        # Preserve associations independently of the prior expanded display.
+        by_source_row=defaultdict(list)
+        for key in entries:
+            t,address=key
+            by_source_row[(t,int(''.join(c for c in address if c.isdigit())))].append(key)
+        for key,values in source_row_keys.items():
+            by_source_row[key]=list(set(by_source_row[key]) | values)
+        center_keys=defaultdict(set)
+        for i,record in enumerate(records,7):
+            for t in targets:
+                for n in record[t+'_rows'].split(';'):
+                    if not n.isdigit(): continue
+                    for key in by_source_row.get((t,int(n)),[]):
+                        e=entries[key]; e['pns'].add(record['part_number']); e['names'].add(record['part_name']); e['centers'].add(i)
+                        center_keys[(i,t)].add(key)
+        report['reverse_unconfirmed_by_sheet']={t:sum(k[0]==t and bool(e['codes'] & {'E02_CANDIDATE','R02_UNMATCHED_FAILURE_TEXT'}) for k,e in entries.items()) for t in targets}
+        report['reverse_unconfirmed_cells']=sum(report['reverse_unconfirmed_by_sheet'].values())
+        report['note_count']=len(note_keys)
+        report['note_missing_count']=len(set(entries)-note_keys)
+        report['internal_diagnostic_count']=len(internal_evidence)
+        ordered=sorted(entries,key=lambda k:(targets.index(k[0]),int(''.join(c for c in k[1] if c.isdigit())),k[1]))
+        index={key:i for i,key in enumerate(ordered,7)}
+        rows=[]; full_candidates=[]; dimensions=[]
+        for t,address in ordered:
+            e=entries[(t,address)]
+            raw=book.Worksheets(t).Range(address).Value2
+            pns=sorted(e['pns']); names=sorted(e['names'])
+            codes=e['codes']
+            if codes=={'C03'}: status='도면 정보 확인'
+            elif 'E06' in codes: status='수량 불일치'
+            elif 'E04' in codes: status='품명 불일치'
+            elif 'E03_CANDIDATE' in codes: status='품번 확인 필요'
+            elif 'E02_CANDIDATE' in codes: status='도면 품번 미확인'
+            elif 'R02_UNMATCHED_FAILURE_TEXT' in codes: status='도면 품명 미확인'
+            elif 'C01' in codes: status='식별자·품번 대응 확인' if t=='FMECA' else '품번 확인 필요'
+            else: status='검토 필요'
+            if len(codes)>1: status+=' (복수 사유)'
+            if (t,address) not in note_keys: status='메모 미생성 · '+status
+            exact_base=all(c.startswith('C01 | EXACT_BASE_NAME') for c in e['reasons'])
+            if exact_base and t in ('FMECA','RAM Matrix'):
+                identifier=any('IDENTIFIER_UNVERIFIED' in c for c in e['reasons'])
+                multiple=any('MULTIPLE_PN_CANDIDATES' in c for c in e['reasons'])
+                status='식별자·품번 대응 확인' if identifier else '품번 대응 확인'
+                dimensions.append(('품명 일치','미확정' if identifier or multiple else '확인 필요','미확정' if identifier else '해당 검토 사유 없음'))
+            else:
+                dimensions.append(('개별 근거 확인','개별 근거 확인','개별 근거 확인'))
+            rows.append((' / '.join(pns[:3])+(' 외 '+str(len(pns)-3)+'개' if len(pns)>3 else ''),' / '.join(names),t,status,address,'' if raw is None else str(raw),'이동','복귀'))
+            full_candidates.append(('\n'.join(pns),'\n'.join(sorted(e['reasons'])),', '.join(str(n) for n in sorted({missing_center_rows[all_records[k-7]['part_number']] for k in e['centers'] if all_records[k-7]['part_number'] in missing_center_rows}))))
+        # Every raw finding must resolve to a visible worklist row; preserve exact raw fields.
+        evidence_rows=[(t,filename,item.get('cell',''),address,index.get((t,address),0),json.dumps(item,ensure_ascii=False,sort_keys=True)) for t,filename,item,address in evidence]
+        with (diagnostics/'WORKLIST_INTERNAL_EVIDENCE.csv').open('w',encoding='utf-8-sig',newline='') as f:
+            w=csv.writer(f); w.writerow(('sheet','source_file','original_cell','physical_cell','raw_finding_json')); w.writerows((t,filename,item.get('cell',''),address,json.dumps(item,ensure_ascii=False,sort_keys=True)) for t,filename,item,address in internal_evidence)
+        lost=sum(not x[4] for x in evidence_rows)
+        with (diagnostics/'WORKLIST_EVIDENCE.csv').open('w',encoding='utf-8-sig',newline='') as f:
+            w=csv.writer(f); w.writerow(('sheet','source_file','original_cell','physical_cell','worklist_row','raw_finding_json')); w.writerows(evidence_rows)
+        report['evidence_input']=len(evidence); report['evidence_mapped']=len(evidence)-lost; report['evidence_lost']=lost
+        if lost: raise RuntimeError('WORKLIST_EVIDENCE_LOSS')
+        detail.Range('N6:P6').Value2=(('품명 검증','품번 검증','식별자 검증'),)
+        detail.Range('N6:P6').Interior.Color=rgb(36,91,108); detail.Range('N6:P6').Font.Color=rgb(255,255,255)
+        detail.Range('N6:P6').Font.Bold=True
+        detail.Range('K6:M6').Value2=(('전체 도면 품번 후보','검토 근거','종합검토 대응 행'),)
+        detail.Range('K6:M6').Interior.Color=rgb(36,91,108); detail.Range('K6:M6').Font.Color=rgb(255,255,255); detail.Range('K6:M6').Font.Bold=True
+        detail.Range('A2').Value2=''
+        detail.Range('A3').Value2='검토 방법 : 메모 확인 및 수정 후 O 표시, 미해결 X 유지. Alt + ← 이전 위치 복귀.'
+        last=6+len(rows)
+        if rows:
+            if last>1048576: raise RuntimeError('MATCH_DETAIL_ROW_LIMIT')
+            detail.Range('A7:H'+str(last)).NumberFormat='@'; detail.Range('A7:H'+str(last)).Value2=tuple(rows)
+            detail.Range('K7:M'+str(last)).NumberFormat='@'; detail.Range('K7:M'+str(last)).Value2=tuple(full_candidates)
+            detail.Range('N7:P'+str(last)).Value2=tuple(dimensions)
+            status_range=detail.Range('I7:I'+str(last)); status_range.Value2=tuple(('X',) for _ in rows)
+            status_range.HorizontalAlignment=-4108
+            try:
+                status_range.Validation.Add(3,1,1,'O,X')
+                status_range.Validation.InCellDropdown=True
+            except Exception as e: report['warnings'].append('REVIEW_DROPDOWN:'+type(e).__name__)
+            detail.Range('J7:J'+str(last)).NumberFormat='@'
+            palette=(rgb(222,235,246),rgb(225,239,226),rgb(245,235,218),rgb(237,228,247))
+            for i,(t,address) in enumerate(ordered,7):
+                e=entries[(t,address)]
+                band=detail.Range('A'+str(i)+':M'+str(i)); band.Interior.Color=palette[targets.index(t)]
+                border=band.Borders(9); border.LineStyle=1; border.Weight=1; border.Color=rgb(185,195,202)
+                link(detail,detail.Cells(i,7),t,address,'이동 : '+address)
+                note=book.Worksheets(t).Range(address).Comment if (t,address) in note_keys else None
+                detail.Cells(i,8).NumberFormat='@'; detail.Cells(i,8).Value2=str(note.Text()) if note is not None else '메모 미생성 — 검토 근거 확인'
+            detail.Range('A6:P'+str(last)).AutoFilter()
+            detail.Range('A7:M'+str(last)).WrapText=True
+        # Keep center coverage values, but route only actual findings to worklist.
+        center_links=[]
+        # Coverage dashboard is intentionally link-free; source links remain in detail.
+        coverage_exceptions=[]
+        for record,states in zip(all_records,full_statuses):
+            for t,state in zip(targets,states):
+                if state.startswith('R01') or (state.startswith('R02') and not record[t+'_rows'].strip()):
+                    coverage_exceptions.append((record['part_number'],record['part_name'],t,'검증 불가' if state=='R01_SHEET_UNAVAILABLE' else '반영 위치 확인',state))
+        report['coverage_exception_count']=len(coverage_exceptions)
+        if coverage_exceptions:
+            start_extra=last+1; end_extra=last+len(coverage_exceptions)
+            for j,(pn,name,t,label,state) in enumerate(coverage_exceptions,start_extra):
+                detail.Range('A'+str(j)+':F'+str(j)).NumberFormat='@'
+                detail.Range('A'+str(j)+':F'+str(j)).Value2=((pn,name,t,label,'',''),)
+                detail.Cells(j,8).Value2='메모 외 확인사항: '+label
+                detail.Cells(j,9).Value2='X'; detail.Cells(j,12).Value2=state
+                detail.Range('A'+str(j)+':P'+str(j)).Interior.Color=rgb(245,235,218)
+                try: detail.Cells(j,9).Validation.Add(3,1,1,'O,X')
+                except Exception as e: report['warnings'].append('EXCEPTION_DROPDOWN:'+type(e).__name__)
+            detail.AutoFilterMode=False
+            detail.Range('A6:P'+str(end_extra)).AutoFilter()
+            detail.Range('A'+str(start_extra)+':P'+str(end_extra)).WrapText=True
+            detail.Range('A'+str(start_extra)+':P'+str(end_extra)).Rows.AutoFit()
+        ws.Rows('2:4').Hidden=True
+        detail.Rows(2).Hidden=True; detail.Rows(4).Hidden=True
+        for i,w in enumerate((28,34,24,28,14,45,20,20,16,36,42,55,25),1): detail.Columns(i).ColumnWidth=w
+        for col in (14,15,16): detail.Columns(col).ColumnWidth=20
+        outlines=[]; matches=ordered
+        report['unique_worklist_cells']=len(ordered)
+        report['unmapped_worklist_cells']=sum(not e['centers'] for e in entries.values())
+        report['worklist_reason_count']=sum(len(e['reasons']) for e in entries.values())
+        report['candidate_only_rows']=report['unmapped_worklist_cells']
+        report['stage']='CENTER_LINKS'
+        for row,col,t,address in center_links:
+            cell=ws.Cells(row,col)
+            label=str(cell.Value2)
+            link(ws,cell,t,address,label)
+        ws.Range('A2:H5').Font.Size=9
+        ws.Range('A6:H6').Font.Size=10
+        ws.Range('A7:H'+str(end)).Font.Size=9
+        detail.Range('A1:H1').Font.Size=16
+        detail.Range('A2:I5').Font.Size=9
+        detail.Range('A6:K6').Font.Size=10
+        if rows:
+            detail.Range('A7:K'+str(last)).Font.Size=9
+            detail.Range('A7:M'+str(last)).Rows.AutoFit()
+        if outlines:
+            report['stage']='GROUP_OUTLINE'
+            try:
+                detail.Outline.SummaryRow=0
+                for first,last_child in outlines:
+                    detail.Rows(str(first)+':'+str(last_child)).Group()
+                detail.Outline.ShowLevels(RowLevels=1)
+            except Exception as e: report['warnings'].append('GROUP_OUTLINE:'+type(e).__name__)
+        report['visible_match_rows']=len(matches)-sum(b-a+1 for a,b in outlines)
+        report['match_rows']=len(matches); report['planned_links']=len(expected_links); report['verified_links']=0
+        ws.Range('A6:H'+str(end)).AutoFilter()
+        ws.Range('A7:H'+str(end)).Rows.AutoFit()
+        report['stage']='FINAL_ORDER'
+        try:
+            detail.Activate(); app.ActiveWindow.FreezePanes=False; app.ActiveWindow.SplitRow=6; app.ActiveWindow.SplitColumn=0; app.ActiveWindow.FreezePanes=True
+        except Exception as e: report['warnings'].append('DETAIL_FREEZE:'+type(e).__name__)
+        # Explicitly enforce final tab order, independently of Add/After behavior.
+        if int(ws.Index)!=1: ws.Move(book.Sheets(1))
+        if int(detail.Index)!=2: detail.Move(pythoncom.Missing,ws)
+        if [str(book.Sheets(i).Name) for i in range(1,book.Sheets.Count+1)]!=['종합검토','세부사항']+original:
+            raise RuntimeError('CENTER_SHEET_ORDER_BEFORE_SAVE')
+        ws.Activate()
+        try:
+            app.ActiveWindow.FreezePanes=False; app.ActiveWindow.SplitRow=6; app.ActiveWindow.SplitColumn=3; app.ActiveWindow.FreezePanes=True
+        except Exception as e: report['warnings'].append('CENTER_FREEZE:'+type(e).__name__)
+        report['stage']='SAVE_CENTER'
+        book.Save(); book.Close(SaveChanges=False); book=None
+        book=app.Workbooks.Open(str(path.resolve()),UpdateLinks=0,ReadOnly=True,AddToMru=False)
+        report['stage']='VERIFY_CENTER'
+        actual=[str(book.Sheets(i).Name) for i in range(1,book.Sheets.Count+1)]
+        if actual!=['종합검토','세부사항']+original: raise RuntimeError('CENTER_SHEET_STRUCTURE_MISMATCH')
+        if str(book.ActiveSheet.Name)!='종합검토': raise RuntimeError('CENTER_ACTIVE_SHEET_MISMATCH')
+        if tuple(book.Worksheets('세부사항').Range('I6:J6').Value2[0])!=('검토완료(O/X)','비고'): raise RuntimeError('MATCH_REVIEW_HEADER_MISMATCH')
+        if rows:
+            if any(v[0]!='X' for v in book.Worksheets('세부사항').Range('I7:I'+str(last)).Value2): raise RuntimeError('MATCH_REVIEW_STATUS_MISMATCH')
+        if rows:
+            reopened=book.Worksheets('세부사항')
+            observed=reopened.Range('C7:E'+str(last)).Value2
+            if [(str(v[0]),str(v[2])) for v in observed]!=ordered: raise RuntimeError('WORKLIST_CELL_REOPEN_MISMATCH')
+            actual_dimensions=reopened.Range('N7:P'+str(last)).Value2
+            if tuple(tuple(v) for v in actual_dimensions)!=tuple(dimensions): raise RuntimeError('WORKLIST_DIMENSION_REOPEN_MISMATCH')
+            actual_evidence=reopened.Range('K7:M'+str(last)).Value2
+            if tuple(tuple('' if v is None else str(v) for v in row) for row in actual_evidence)!=tuple(full_candidates): raise RuntimeError('WORKLIST_EVIDENCE_REOPEN_MISMATCH')
+        if not note_keys.issubset(set(ordered)): raise RuntimeError('WORKLIST_NOTE_LOSS')
+        report['note_verified_count']=len(note_keys)
+        report['evidence_verified']=len(evidence)
+        values=book.Worksheets('종합검토').Range('A7:H'+str(end)).Value2
+        for expected,observed in zip(data,values):
+            if tuple(str(v) if v is not None else '' for v in observed)!=expected: raise RuntimeError('CENTER_VALUE_MISMATCH')
+            report['verified_rows']+=1
+        if report['verified_rows']!=len(data): raise RuntimeError('CENTER_ROW_COUNT_MISMATCH')
+        for sheet,address,sub in expected_links:
+            links=book.Worksheets(sheet).Range(address).Hyperlinks
+            if links.Count!=1 or str(links.Item(1).SubAddress)!=sub: raise RuntimeError('CENTER_LINK_MISMATCH')
+            report['verified_links']+=1
+        if report['verified_links']!=report['planned_links']: raise RuntimeError('CENTER_LINK_COUNT_MISMATCH')
+        if book.Worksheets('종합검토').Hyperlinks.Count!=0: raise RuntimeError('UNEXPECTED_CENTER_LINK')
+        if book.Worksheets('종합검토').UsedRange.Columns.Count>8: raise RuntimeError('CENTER_EXTRA_COLUMNS')
+        if str(book.Worksheets('종합검토').Range('H6').Value2)!='비고': raise RuntimeError('CENTER_REMARK_HEADER_MISMATCH')
+        if coverage_exceptions:
+            observed=book.Worksheets('세부사항').Range('A'+str(last+1)+':D'+str(last+len(coverage_exceptions))).Value2
+            if tuple(tuple(v) for v in observed)!=tuple(x[:4] for x in coverage_exceptions): raise RuntimeError('COVERAGE_EXCEPTION_LOSS')
+        report['status']='CENTER_COMPLETE'; report['stage']='COMPLETE'
+    except Exception as e:
+        report['errors'].append(type(e).__name__)
+        if isinstance(e,RuntimeError): report['errors'].append(str(e))
+    finally:
+        if book is not None:
+            try: book.Close(SaveChanges=False)
+            except Exception: report['status']='CENTER_REVIEW_REQUIRED'
+        if app is not None:
+            try: app.Quit()
+            except Exception: report['status']='CENTER_REVIEW_REQUIRED'
+        pythoncom.CoUninitialize()
+        (archive/'IPR_CENTER_REPORT.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+    return report
+
+def analyze_review_workload(archive):
+    from collections import defaultdict
+    root=archive/'IPS_DIAGNOSTICS'
+    def read(filename):
+        with (root/filename).open(encoding='utf-8-sig',newline='') as f:
+            return list(csv.DictReader(f))
+    def write(filename,headers,rows):
+        with (root/filename).open('w',encoding='utf-8-sig',newline='') as f:
+            w=csv.writer(f); w.writerow(headers)
+            for row in rows:
+                w.writerow([("'"+v if isinstance(v,str) and v.startswith(('=','+','-','@')) else v) for v in row])
+    matrix=read('PART_COVERAGE_MATRIX.csv')
+    targets=list(LAYOUT)
+    findings=defaultdict(list)
+    reason_counts=Counter()
+    raw_counts=Counter()
+    for sheet,filename in [('GBL','GBL_DETAIL_REVIEW.csv'),('LCN Family Tree','LCN_DETAIL_REVIEW.csv'),('FMECA','FMECA_DETAIL_REVIEW.csv'),('RAM Matrix','RAM_DETAIL_REVIEW.csv'),('GBL','GBL_QUANTITY_REVIEW.csv')]:
+        for item in read(filename):
+            code=item.get('code',item.get('status',''))
+            if not code.startswith(('E','R','C')): continue
+            address=item.get('cell','')
+            reason=item.get('basis','')
+            raw_counts[sheet]+=1
+            reason_counts[(sheet,code,reason)]+=1
+            findings[(sheet,int(item['row']))].append((address,code,reason,item.get('identifier',''),item.get('cad_part_number_candidates','')))
+    associations=[]; per_part=[]; mapped=set(); all_cells=set(); all_row_pairs=set()
+    for record in matrix:
+        pn=record['part_number']; name=record['part_name']
+        counts=[]; candidate_counts=[]; missing=0; location=0
+        for sheet in targets:
+            status=record[sheet]
+            rr=sorted({int(v) for v in record[sheet+'_rows'].split(';') if v.isdigit() and int(v)>0})
+            missing+=int(status.startswith('E01'))
+            location+=int(status=='R01_MASTER_UNCERTAIN' and not rr)
+            candidate_counts.append(len(rr))
+            cells=set()
+            for row in rr:
+                for address,code,basis,identifier,candidates in findings.get((sheet,row),[]):
+                    mapped.add((sheet,row,address,code,basis))
+                    all_cells.add((sheet,address))
+                    all_row_pairs.add((pn,sheet,address))
+                    cells.add(address)
+                    associations.append((pn,name,sheet,status,row,address,code,basis,identifier,candidates))
+            counts.append(len(cells))
+        per_part.append((pn,name,*candidate_counts,sum(candidate_counts),*counts,sum(counts),missing,location,record['GBL'],record['LCN Family Tree'],record['FMECA'],record['RAM Matrix']))
+    unmapped=[]
+    for (sheet,row),items in sorted(findings.items()):
+        for address,code,basis,identifier,candidates in items:
+            if (sheet,row,address,code,basis) not in mapped:
+                unmapped.append((sheet,row,address,code,basis,identifier,candidates))
+    unique_findings={(sheet,row,address,code,basis) for (sheet,row),items in findings.items() for address,code,basis,identifier,candidates in items}
+    source_cells={(sheet,address) for sheet,row,address,code,basis in unique_findings}
+    shared=defaultdict(set)
+    for pn,sheet,address in all_row_pairs: shared[(sheet,address)].add(pn)
+    write('WORKLOAD_PART_ANALYSIS.csv',['part_number','part_name','gbl_candidate_rows','lcn_candidate_rows','fmeca_candidate_rows','ram_candidate_rows','total_candidate_rows','gbl_review_cells','lcn_review_cells','fmeca_review_cells','ram_review_cells','total_review_cells','missing_sheet_count','location_review_count','gbl_status','lcn_status','fmeca_status','ram_status'],sorted(per_part,key=lambda x:(-x[11],-x[6],x[0])))
+    write('WORKLOAD_REASON_ANALYSIS.csv',['sheet','code','basis','finding_count'],[(a,b,c,n) for (a,b,c),n in sorted(reason_counts.items())])
+    write('WORKLOAD_ASSOCIATIONS.csv',['part_number','part_name','sheet','coverage_status','row','cell','code','basis','identifier','candidate_part_numbers'],associations)
+    write('WORKLOAD_UNMAPPED_REVIEW.csv',['sheet','row','cell','code','basis','identifier','candidate_part_numbers'],unmapped)
+    write('WORKLOAD_SHARED_CELLS.csv',['sheet','cell','associated_cad_count','associated_cad_part_numbers'],[(sheet,address,len(pns),' / '.join(sorted(pns))) for (sheet,address),pns in sorted(shared.items()) if len(pns)>1])
+    summary={'status':'ANALYSIS_COMPLETE','cad_parts':len(matrix),'candidate_row_associations':sum(x[6] for x in per_part),'raw_findings':sum(raw_counts.values()),'unique_findings':len(unique_findings),'unique_source_cells':len(source_cells),'cad_review_cell_associations':len(all_row_pairs),'shared_source_cells':sum(len(pns)>1 for pns in shared.values()),'repeated_cell_associations':len(all_row_pairs)-len(all_cells),'unmapped_findings':len(unmapped),'max_review_cells_per_part':max((x[11] for x in per_part),default=0),'max_candidate_rows_per_part':max((x[6] for x in per_part),default=0),'missing_sheet_associations':sum(x[12] for x in per_part),'location_review_associations':sum(x[13] for x in per_part),'raw_findings_by_sheet':dict(raw_counts),'automatic_closures':0,'note':'Candidate associations are not confirmed identity or independent human tasks. C03 and other diagnostic findings are included. No review suppressed.'}
+    (root/'WORKLOAD_SUMMARY.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2),encoding='utf-8')
+    return summary
+
+def extract_cad(base):
+    start=time.monotonic()
+    run_stamp=datetime.now().strftime('%Y%m%d_%H%M%S')
+    source=base/'INPUT'
+    master=base/'cadpart_handle.py'
+    if not master.is_file(): raise RuntimeError('MASTER_MISSING')
+    paths=sorted(p for p in source.rglob('*') if p.is_file() and p.suffix.lower()=='.dwg')
+    if not paths: raise RuntimeError('NO_DWG')
+    out=base/'IPS_RESULT'
+    out.mkdir(exist_ok=True)
+    # Fresh isolated workspace prevents reuse of previous BOM or unrelated DWGs.
+    with tempfile.TemporaryDirectory(prefix='IPS_RUN_',dir=str(base)) as tmp:
+        work=Path(tmp)
+        shutil.copy2(master,work/master.name)
+        cadinput=work/'CAD_INPUT'
+        cadinput.mkdir()
+        for p in paths:
+            dest=cadinput/p.relative_to(source)
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copy2(p,dest)
+        print(f'{VERSION} | DWG {len(paths)} | CAD EXTRACTION',flush=True)
+        proc=subprocess.run([sys.executable,str(work/master.name)],cwd=str(work))
+        cadout=work/'CAD_RESULT'
+        detail=cadout/'DETAIL_DATA'
+        if proc.returncode or not (detail/'LATEST_RUN.txt').is_file():
+            raise RuntimeError('CAD_FAILED')
+        latest=(detail/'LATEST_RUN.txt').read_text(encoding='utf-8').strip()
+        if Path(latest).name!=latest or not latest: raise RuntimeError('INVALID_RUN')
+        scan=json.loads((detail/latest/'PORTABLE_REPORT.json').read_text(encoding='utf-8'))
+        if scan.get('drawings')!=len(paths) or scan.get('scanned')!=len(paths) or scan.get('failures'):
+            raise RuntimeError('CAD_INCOMPLETE')
+        bom=cadout/'BOM_HIERARCHY.xlsx'
+        if not bom.is_file(): raise RuntimeError('BOM_MISSING')
+        # Preserve each successful extraction locally, without overwriting old results.
+        archive=out/('CAD_RUN_'+run_stamp)
+        serial=0
+        while True:
+            try: archive.mkdir(); break
+            except FileExistsError:
+                serial+=1; archive=out/('CAD_RUN_'+run_stamp+'_'+str(serial))
+        shutil.copytree(cadout,archive/'CAD_RESULT')
+        return archive
+
+def validate_archive(base, cadroot):
+    start=time.monotonic()
+    ipr=base/'IPS_INPUT'/'IPR_PACKAGE.xlsx'
+    if not ipr.is_file(): raise RuntimeError('IPR_MISSING')
+    detail=cadroot/'DETAIL_DATA'
+    latest=(detail/'LATEST_RUN.txt').read_text(encoding='utf-8').strip()
+    if not latest or Path(latest).name!=latest: raise RuntimeError('INVALID_RUN')
+    scan=json.loads((detail/latest/'PORTABLE_REPORT.json').read_text(encoding='utf-8'))
+    drawing_count=scan.get('drawings',0)
+    if not drawing_count or scan.get('scanned')!=drawing_count or scan.get('failures'): raise RuntimeError('CAD_INCOMPLETE')
+    bom=cadroot/'BOM_HIERARCHY.xlsx'
+    if not bom.is_file() or not (detail/latest/'BOM_HIERARCHY.csv').is_file(): raise RuntimeError('BOM_MISSING')
+    out=base/'IPS_RESULT'; out.mkdir(exist_ok=True)
+    archive=Path(tempfile.mkdtemp(prefix='IPR_RUN_'+datetime.now().strftime('%Y%m%d_%H%M%S')+'_',dir=str(out)))
+    (archive/'CAD_SOURCE.json').write_text(json.dumps({'cadroot':str(cadroot.resolve()),'run':latest,'drawings':drawing_count},ensure_ascii=False,indent=2),encoding='utf-8')
+    report=run(base,bom)
+    result=coverage(base,detail/latest) if not report['summary']['read_errors'] else None
+    if result:
+        saved=archive/'IPS_DIAGNOSTICS'; saved.mkdir()
+        for filename in ('PART_COVERAGE_MATRIX.csv','MISSING_REVIEW.csv','FAILURE_IDENTIFIER_REVIEW.csv','NAME_MISMATCH_REVIEW.csv','UNIDENTIFIED_MASTER.csv','COMMON_MISSING_REVIEW.csv','GBL_DETAIL_REVIEW.csv','GBL_REPEAT_CONTEXT.csv','GBL_VALUE_PREVIEW.csv','GBL_QUANTITY_REVIEW.csv','CROSS_VALIDATION_REVIEW.csv','CROSS_VALIDATION_SUMMARY.csv','RAM_DETAIL_REVIEW.csv','RAM_ROW_AUDIT.csv','RAM_HEADER_REVIEW.csv','RAM_HEADER_STRUCTURE.csv','RAM_HEADER_DIAGNOSTIC.json','RAM_SCHEMA.json','FMECA_DETAIL_REVIEW.csv','FMECA_ROW_AUDIT.csv','FMECA_FMI_EXCLUDED.csv','FMECA_FMI_ROW_AUDIT.csv','HEADER_BLOCK_DETECTION.csv','HEADER_PATTERN.json','HEADER_STRUCTURE.csv','FMI_CELL_DIAGNOSTIC.csv','HEADER_STYLE_PATTERN.json','HEADER_DIAGNOSTIC_SUMMARY.json','LCN_DETAIL_REVIEW.csv','LCN_SCHEMA.json','REPEATED_HEADER_REVIEW.csv','GBL_SCHEMA.json','COVERAGE_SUMMARY.json','STRUCTURE_DIAGNOSTIC.json','LOCAL_ONLY_SHEET_NAMES.csv'):
+            shutil.copy2(base/'IPS_RESULT'/'DETAIL_DATA'/filename,saved/filename)
+    workload={'status':'NOT_RUN'}
+    if result:
+        try: workload=analyze_review_workload(archive)
+        except Exception as e:
+            workload={'status':'ANALYSIS_ERROR','error_type':type(e).__name__}
+            (archive/'IPS_DIAGNOSTICS'/'WORKLOAD_SUMMARY.json').write_text(json.dumps(workload,ensure_ascii=False,indent=2),encoding='utf-8')
+    copy_report=create_review_copy(ipr,archive) if result else {'status':'NOT_CREATED'}
+    annotation=annotate_review_copy(archive) if copy_report['status']=='COPY_CREATED' else {'status':'NOT_CREATED'}
+    center=create_review_center(archive) if annotation['status']=='ANNOTATION_COMPLETE' else {'status':'NOT_CREATED'}
+    errors=[]
+    for role,entries in report['workbooks'].items():
+        if isinstance(entries,dict):
+            errors.append(role+':'+entries.get('error_type','UNKNOWN'))
+        else:
+            errors.extend(role+':S'+str(e['sheet_id'])+':'+e.get('error_type','UNKNOWN') for e in entries if e['status']=='READ_ERROR')
+    print(f'{VERSION} | DWG {drawing_count} | CAD COMPLETE | STRUCTURE {report["summary"]["status"]} | ERR {",".join(errors) or "0"} | ELAPSED {time.monotonic()-start:.2f}s')
+    if result:
+        print(f'{VERSION} | DWG {drawing_count} | PARTS {result["unique_parts"]} | UNIDENTIFIED {result["unidentified_master_rows"]} | '+ ' | '.join(t+':'+str(sum(v for k,v in result['sheets'][t].items() if k.startswith('E01'))) for t in LAYOUT)+' | GBL_DETAIL '+str(sum(result['gbl_detail_counts'].values()))+' | GBL_VALUE_PREVIEW '+str(sum(result['gbl_value_preview_counts'].values()))+' | E06 '+str(result['gbl_value_preview_counts'].get('E06',0))+' | QTY_R01 '+str(sum(v for k,v in result['gbl_value_preview_counts'].items() if k.startswith('R01')))+' | LCN_DETAIL '+str(sum(result['lcn_detail_counts'].values()))+' | FMECA_DETAIL '+str(sum(result['fmeca_detail_counts'].values()))+' | RAM_DETAIL '+str(sum(result['ram_detail_counts'].values()))+' | CROSS '+str(sum(result['cross_counts'].values()))+' | IPR_COPY '+copy_report['status']+' | IPR_MARK '+annotation['status']+' | PLAN '+str(annotation.get('planned_cells',0))+' | WRITE '+str(annotation.get('written_cells',0))+' | VERIFY '+str(annotation.get('verified_cells',0))+' | RED '+str(annotation.get('red_cells',0))+' | QTY_RED '+str(annotation.get('quantity_verified_red_cells',0))+' | PN_RED '+str(annotation.get('pn_verified_red_cells',0))+' | NOTE_SIZE_WARN '+str(annotation.get('note_size_warnings',0))+' | NOTE_LAYOUT '+str(annotation.get('note_layout_verified',0))+' | LAYOUT_WARN '+str(annotation.get('note_layout_warnings',0))+' | CENTER '+center['status']+' | CENTER_STAGE '+center.get('stage','NOT_STARTED')+' | CENTER_WARN '+str(len(center.get('warnings',[])))+' | CENTER_ROWS '+str(center.get('verified_rows',0))+' | MISSING '+str(center.get('missing_candidates',0))+' | LOCATION_REVIEW '+str(center.get('location_review_count',0))+' | MATCH_ROWS '+str(center.get('match_rows',0))+' | LINKS '+str(center.get('verified_links',0))+' | WORKLOAD '+workload['status']+' | RAW_FINDINGS '+str(workload.get('raw_findings',0))+' | SOURCE_CELLS '+str(workload.get('unique_source_cells',0))+' | CAD_CELL_PAIRS '+str(workload.get('cad_review_cell_associations',0))+' | SHARED_CELLS '+str(workload.get('shared_source_cells',0))+' | REPEAT_PAIRS '+str(workload.get('repeated_cell_associations',0))+' | MAX_REVIEW '+str(workload.get('max_review_cells_per_part',0))+' | MAX_CANDIDATE '+str(workload.get('max_candidate_rows_per_part',0))+' | UNMAPPED '+str(workload.get('unmapped_findings',0))+' | WORKLIST '+str(center.get('unique_worklist_cells',0))+' | WORKLIST_UNMAPPED '+str(center.get('unmapped_worklist_cells',0))+' | WORKLIST_REASONS '+str(center.get('worklist_reason_count',0))+' | EVIDENCE '+str(center.get('evidence_input',0))+' | EVIDENCE_VERIFIED '+str(center.get('evidence_verified',0))+' | EVIDENCE_LOST '+str(center.get('evidence_lost',0))+' | NOTES '+str(center.get('note_count',0))+' | NOTES_VERIFIED '+str(center.get('note_verified_count',0))+' | NOTE_MISSING '+str(center.get('note_missing_count',0))+' | INTERNAL '+str(center.get('internal_diagnostic_count',0))+' | REVERSE_UNCONFIRMED '+str(center.get('reverse_unconfirmed_cells',0))+' | REVIEW_REQUIRED')
+    return int(bool(report['summary']['read_errors']) or bool(result and result['unavailable_sheets']) or copy_report['status']!='COPY_CREATED' or annotation['status']!='ANNOTATION_COMPLETE' or center['status']!='CENTER_COMPLETE')
+
+def discover_cad(base):
+    # Never silently select a smaller or unrelated historical extraction.
+    from collections import Counter
+    import ntpath
+    inputs=[p for p in (base/'INPUT').rglob('*') if p.is_file() and p.suffix.lower()=='.dwg']
+    expected=Counter(p.name.casefold() for p in inputs)
+    candidates=set()
+    direct=base/'CAD_RESULT'
+    if direct.is_dir(): candidates.add(direct)
+    for report in (base/'IPS_RESULT').rglob('PORTABLE_REPORT.json'):
+        if report.parent.parent.name=='DETAIL_DATA' and report.parent.parent.parent.name=='CAD_RESULT':
+            candidates.add(report.parent.parent.parent)
+    valid=[]; audit=[]
+    for root in sorted(candidates,key=str):
+        rec={'root':str(root),'status':'REJECTED','drawings':0}
+        try:
+            detail=root/'DETAIL_DATA'
+            latest=(detail/'LATEST_RUN.txt').read_text(encoding='utf-8').strip()
+            if not latest or Path(latest).name!=latest: raise RuntimeError('INVALID_RUN')
+            run=detail/latest
+            scan=json.loads((run/'PORTABLE_REPORT.json').read_text(encoding='utf-8'))
+            count=scan.get('drawings',0); rec['drawings']=count
+            if not count or scan.get('scanned')!=count or scan.get('failures'): raise RuntimeError('CAD_INCOMPLETE')
+            if not (root/'BOM_HIERARCHY.xlsx').is_file(): raise RuntimeError('BOM_MISSING')
+            with (run/'DRAWING_INDEX.csv').open(encoding='utf-8-sig',newline='') as f:
+                rows=list(csv.DictReader(f))
+            observed=Counter(ntpath.basename(str(row.get('file','')).strip()).casefold() for row in rows)
+            if len(rows)!=count or '' in observed: raise RuntimeError('DRAWING_INDEX_INCOMPLETE')
+            if expected and (count!=len(inputs) or observed!=expected): raise RuntimeError('INPUT_DRAWING_LIST_MISMATCH')
+            if expected and any(n>1 for n in expected.values()): raise RuntimeError('DUPLICATE_DRAWING_BASENAME')
+            rec['status']='MATCH' if expected else 'UNVERIFIED_INPUT_ABSENT'
+            valid.append((root,rec))
+        except Exception as e:
+            rec['reason']=str(e) if isinstance(e,RuntimeError) else type(e).__name__
+        audit.append(rec)
+    out=base/'IPS_RESULT'; out.mkdir(exist_ok=True)
+    (out/'CAD_SELECTION_REPORT.json').write_text(json.dumps({'input_count':len(inputs),'candidates':audit},ensure_ascii=False,indent=2),encoding='utf-8')
+    if not valid: raise RuntimeError('CAD_RESULT_NO_INPUT_MATCH')
+    if len(valid)!=1: raise RuntimeError('CAD_RESULT_MULTIPLE_MATCHES')
+    root,rec=valid[0]
+    if not expected: raise RuntimeError('INPUT_REQUIRED_FOR_SAFE_CAD_SELECTION')
+    print(f'{VERSION} | CAD_SELECTED | DWG {rec["drawings"]} | INPUT_LIST_MATCH',flush=True)
+    return root
+
+def check_single_ipr(base):
+    files=[p for p in (base/'IPS_INPUT').glob('*.xlsx') if not p.name.startswith('~$')]
+    if len(files)!=1 or files[0].name.lower()!='ipr_package.xlsx':
+        raise RuntimeError('V0.9.1.6_SINGLE_IPR_REQUIRED')
+
+def identify_packages(base,cadroot):
+    import pythoncom
+    import win32com.client
+    detail=cadroot/'DETAIL_DATA'
+    latest=(detail/'LATEST_RUN.txt').read_text(encoding='utf-8').strip()
+    if not latest or Path(latest).name!=latest: raise RuntimeError('INVALID_RUN')
+    root=detail/latest
+    scan=json.loads((root/'PORTABLE_REPORT.json').read_text(encoding='utf-8'))
+    if not scan.get('drawings') or scan.get('scanned')!=scan['drawings'] or scan.get('failures'): raise RuntimeError('CAD_INCOMPLETE')
+    def read(name):
+        with (root/name).open(encoding='utf-8-sig',newline='') as f: return list(csv.DictReader(f))
+    names={}
+    for row in read('BOM_HIERARCHY.csv'):
+        p=identity(row.get('part_number')); n=identity(row.get('part_name'))
+        if p and n: names.setdefault(p,set()).add(n)
+    owners={}
+    for row in read('DRAWING_TITLE_RESULTS.csv'):
+        p=identity(row.get('drawing_part_number')); i=identity(row.get('drawing_index'))
+        if p and i: owners.setdefault(i,set()).add(p)
+    titles={}
+    for row in read('DRAWING_TITLE_RESULTS.csv'):
+        p=identity(row.get('drawing_part_number')); i=identity(row.get('drawing_index'))
+        if p and i and (row.get('status')=='FOUND' or row.get('number_status')=='FOUND_BBOX') and owners.get(i)=={p}: titles.setdefault(p,set()).add(i)
+    # Keep relaxed comparison local to package identification, not the frozen validator.
+    def relaxed(v): return re.sub(r'[\s\-‐‑‒–—−]+','',identity(v)).casefold()
+    def split_qualified_name(value):
+        value=identity(value).replace('（','(').replace('）',')').strip()
+        suffix=[]
+        while True:
+            m=re.search(r'\s*\(([^()]*)\)\s*$',value)
+            if not m: break
+            suffix.insert(0,m.group(1).strip())
+            value=value[:m.start()].strip()
+        return value,tuple(suffix)
+    def name_match(value,keys):
+        if not value: return 'ABSENT'
+        if compact(value) in {compact(n) for n in keys}: return 'EXACT'
+        base,qual=split_qualified_name(value)
+        matches=[]
+        for n in keys:
+            nb,nq=split_qualified_name(n)
+            if not base or relaxed(base)!=relaxed(nb): continue
+            # Qualifiers are identity evidence, not disposable punctuation.
+            if qual and nq:
+                if tuple(compact(q) for q in qual)==tuple(compact(q) for q in nq): matches.append('FORMAT')
+                else: matches.append('QUALIFIER_CONFLICT')
+            elif qual or nq: matches.append('QUALIFIER_UNVERIFIED')
+            else: matches.append('FORMAT')
+        if 'QUALIFIER_CONFLICT' in matches: return 'QUALIFIER_CONFLICT'
+        if 'FORMAT' in matches: return 'FORMAT'
+        if 'QUALIFIER_UNVERIFIED' in matches: return 'QUALIFIER_UNVERIFIED'
+        return 'CONFLICT'
+    title_names={}
+    for row in read('DRAWING_TITLE_RESULTS.csv'):
+        p=identity(row.get('drawing_part_number')); n=identity(row.get('drawing_part_name'))
+        if p in titles and n and row.get('status')=='FOUND': title_names.setdefault(p,set()).add(n)
+    index_rows=read('DRAWING_INDEX.csv')
+    files=sorted(p for p in (base/'IPS_INPUT').rglob('*') if p.is_file() and p.suffix.lower()=='.xlsx' and not p.name.startswith('~$'))
+    if not files: raise RuntimeError('IPR_MISSING')
+    out=base/'IPS_RESULT'; out.mkdir(exist_ok=True)
+    archive=Path(tempfile.mkdtemp(prefix='IPR_IDENTIFY_'+datetime.now().strftime('%Y%m%d_%H%M%S')+'_',dir=str(out)))
+    results=[]; app=None
+    pythoncom.CoInitialize()
+    try:
+        app=win32com.client.DispatchEx('Excel.Application')
+        app.Visible=False; app.DisplayAlerts=False; app.EnableEvents=False; app.AutomationSecurity=3
+        for i,path in enumerate(files,1):
+            rec={'file':str(path.relative_to(base/'IPS_INPUT')),'filename_pn':'','filename_name':'','cover_b4':'','cad_pn':'','cad_names':'','drawing_count':0,'status':'REVIEW_REQUIRED','reason':'','pn_match':'','filename_name_match':'','cover_name_match':'','scope_status':'UNRESOLVED','drawing_indices':'','bom_candidate':'','dwg_filename_candidate':'','filename_qualifier':'','cover_qualifier':'','qualifier_status':''}
+            book=None
+            try:
+                # Strip only explicit ordinal prefixes; preserve actual PN punctuation.
+                stem=path.stem.strip()
+                clean=re.sub(r'^(?:\d{1,3}[.)]\s*|\[\d{1,3}\]\s*|\d{1,3}_)(?=.+)', '', stem, count=1)
+                clean=re.sub(r'^IPR[-_ ]?PACKAGE[_ ]+', '', clean, flags=re.I)
+                hits={}
+                for p in titles:
+                    for text in (stem,clean):
+                        m=re.match(re.escape(p)+r'(?:\s*_\s*|\s+)(.+)$',text,re.I)
+                        if m: hits.setdefault(p,set()).add(m.group(1).strip())
+                pn_mode='EXACT'
+                raw_pn,sep,raw_name=clean.partition('_')
+                if not hits and sep and relaxed(raw_pn):
+                    for p in titles:
+                        if relaxed(p)==relaxed(raw_pn): hits.setdefault(p,set()).add(raw_name.strip())
+                    pn_mode='FORMAT'
+                candidates=sorted(hits)
+                rec['pn_match']=pn_mode if candidates else 'NONE'
+                rec['bom_candidate']=' / '.join(sorted(p for p in names if relaxed(p)==relaxed(raw_pn))) if raw_pn else ''
+                rec['dwg_filename_candidate']=' / '.join(sorted({identity(x.get('drawing_index')) for x in index_rows if raw_pn and relaxed(Path(identity(x.get('file'))).stem)==relaxed(raw_pn)}))
+                if len(candidates)==1:
+                    pn=candidates[0]
+                    options=hits[pn]
+                    fn=sorted(options)[0]
+                    if len(options)>1:
+                        keys={compact(n) for n in names.get(pn,set())}
+                        matched=[n for n in options if compact(n) in keys]
+                        if len(matched)==1: fn=matched[0]
+                else:
+                    pn,_,fn=clean.partition('_')
+                rec.update(filename_pn=raw_pn if sep else pn,filename_name=fn)
+                book=app.Workbooks.Open(str(path.resolve()),UpdateLinks=0,ReadOnly=True,AddToMru=False)
+                try:
+                    cell=book.Worksheets('표지').Range('B4')
+                    if cell.MergeCells: cell=cell.MergeArea.Cells(1,1)
+                    rec['cover_b4']=identity(cell.Value2)
+                except Exception: pass
+                if len(candidates)!=1:
+                    rec['reason']='AMBIGUOUS_FILENAME_PN' if candidates else 'CAD_DRAWING_PN_NOT_FOUND'
+                else:
+                    known=title_names.get(pn) or names.get(pn,set())
+                    rec.update(cad_pn=pn,cad_names=' / '.join(sorted(known)),drawing_count=len(titles[pn]),drawing_indices=';'.join(sorted(titles[pn])))
+                    fm=name_match(fn,known); cm=name_match(rec['cover_b4'],known)
+                    fq=split_qualified_name(fn)[1]; cq=split_qualified_name(rec['cover_b4'])[1]
+                    rec.update(filename_name_match=fm,cover_name_match=cm,filename_qualifier=' | '.join(fq),cover_qualifier=' | '.join(cq))
+                    qc=bool(fq and cq and tuple(compact(q) for q in fq)!=tuple(compact(q) for q in cq))
+                    rec['qualifier_status']='CONFLICT' if qc or 'QUALIFIER_CONFLICT' in (fm,cm) else 'UNVERIFIED' if 'QUALIFIER_UNVERIFIED' in (fm,cm) else 'CONSISTENT_OR_ABSENT'
+                    if pn_mode=='FORMAT' and len({p for p in set(names)|set(titles) if relaxed(p)==relaxed(pn)})!=1:
+                        rec['reason']='NORMALIZED_PN_COLLISION'
+                    elif len(titles[pn])!=1:
+                        rec.update(status='ROOT_IDENTIFIED_MULTI_DWG',reason='MULTIPLE_REPRESENTATIVE_DRAWINGS',scope_status='MULTI_DWG_REVIEW')
+                    else:
+                        rec.update(status='IDENTIFIED',reason='EXACT_PN_MATCH' if pn_mode=='EXACT' else 'FORMAT_NORMALIZED_PN_MATCH',scope_status='SINGLE_DWG_SCOPE_PENDING')
+            except Exception as e:
+                rec.update(status='READ_ERROR',reason=type(e).__name__)
+            finally:
+                if book is not None:
+                    try: book.Close(SaveChanges=False)
+                    except Exception: rec.update(status='READ_ERROR',reason='CLOSE_FAILED')
+            results.append(rec)
+            print(f'{VERSION} | IPR {i}/{len(files)} | {rec["status"]}',flush=True)
+    finally:
+        if app is not None:
+            try: app.Quit()
+            except Exception: pass
+        pythoncom.CoUninitialize()
+    counts=Counter(x['cad_pn'] for x in results if x['cad_pn'])
+    for x in results:
+        if x['cad_pn'] and counts[x['cad_pn']]>1 and x['status'] in ('IDENTIFIED','ROOT_IDENTIFIED_MULTI_DWG'):
+            x.update(status='REVIEW_REQUIRED',reason='MULTIPLE_IPR_SAME_ROOT')
+    with (archive/'IPR_IDENTIFICATION.csv').open('w',encoding='utf-8-sig',newline='') as f:
+        w=csv.DictWriter(f,fieldnames=list(results[0])); w.writeheader(); w.writerows(results)
+    stats=Counter(x['status'] for x in results)
+    summary={'cadroot':str(cadroot.resolve()),'cad_run':latest,'drawings':scan['drawings'],'ipr_count':len(files),'identified':stats['IDENTIFIED'],'root_multi_dwg':stats['ROOT_IDENTIFIED_MULTI_DWG'],'review_required':stats['REVIEW_REQUIRED'],'read_error':stats['READ_ERROR'],'validation_performed':False}
+    (archive/'IPR_IDENTIFICATION_SUMMARY.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2),encoding='utf-8')
+    print(f'{VERSION} | DWG {scan["drawings"]} | IPR {len(files)} | IDENTIFIED {stats["IDENTIFIED"]} | MULTI_DWG {stats["ROOT_IDENTIFIED_MULTI_DWG"]} | REVIEW {stats["REVIEW_REQUIRED"]} | READ_ERROR {stats["READ_ERROR"]} | IDENTIFICATION_ONLY')
+    return int(stats['IDENTIFIED']!=len(files))
+
+def dispatch_ipr(base,cadroot):
+    files=[p for p in (base/'IPS_INPUT').rglob('*') if p.is_file() and p.suffix.lower()=='.xlsx' and not p.name.startswith('~$')]
+    if len(files)==1 and files[0]==base/'IPS_INPUT'/'IPR_PACKAGE.xlsx':
+        return validate_archive(base,cadroot)
+    return identify_packages(base,cadroot)
+
+def integrated(base):
+    archive=extract_cad(base)
+    return dispatch_ipr(base,archive/'CAD_RESULT')
+
+if __name__=='__main__':
+    try:
+        base=Path(__file__).resolve().parent
+        sys.exit(dispatch_ipr(base,discover_cad(base)))
+    except Exception as e:
+        print(f'{VERSION} | STOP | {str(e) if isinstance(e,RuntimeError) else type(e).__name__}')
+        sys.exit(1)
